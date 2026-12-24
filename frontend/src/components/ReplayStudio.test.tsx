@@ -740,6 +740,27 @@ describe('ReplayStudio 真实重放交互', () => {
     expect(document.body).not.toHaveTextContent('sk-api-error-123456');
   });
 
+  it('crypto.randomUUID 为 undefined 的局域网 HTTP 环境仍提交合法 UUID Idempotency-Key', async () => {
+    const originalGetRandomValues = crypto.getRandomValues.bind(crypto);
+    vi.stubGlobal('crypto', {
+      randomUUID: undefined,
+      getRandomValues: (bytes: Uint8Array) => originalGetRandomValues(bytes),
+    });
+    try {
+      const user = userEvent.setup();
+      renderStudio();
+      await confirmReplay(user);
+      await user.click(screen.getByRole('button', { name: '开始真实重放' }));
+
+      await waitFor(() => expect(replaySpan).toHaveBeenCalledTimes(1));
+      const key = vi.mocked(replaySpan).mock.calls[0][3];
+      expect(key).toMatch(UUID_PATTERN);
+      expect(key[14]).toBe('4');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('API 拒绝时展示后端错误且不渲染伪造的重放结果', async () => {
     vi.mocked(replaySpan).mockRejectedValue(new Error('历史请求无法安全重建'));
     const user = userEvent.setup();

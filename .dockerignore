@@ -1,23 +1,21 @@
+# Git / local environment
 .git
-.git/**
+.gitignore
 .env
 .env.*
 !.env.example
+.venv
+venv
+node_modules
+**/node_modules
 
-data/
+# Data and build output
 **/data/
 artifacts/
-
-**/node_modules/
-**/dist/
+*.db
+*.db-wal
+*.db-shm
+frontend/dist/
 **/__pycache__/
 **/.pytest_cache/
 **/.ruff_cache/
-**/.mypy_cache/
-**/.cache/
-**/.vite/
-**/.venv/
-**/venv/
-**/coverage/
-**/*.py[cod]
-**/*.log

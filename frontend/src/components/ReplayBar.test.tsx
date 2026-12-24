@@ -1,4 +1,5 @@
 import { render, screen } from '@testing-library/react';
+import React from 'react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { Span } from '../api/types';
@@ -51,5 +52,44 @@ describe('回放控制交互', () => {
     expect(currentName).toHaveAttribute('title', '节点 Bearer [已隐藏] 与 [已隐藏]');
     expect(document.body).not.toHaveTextContent('bar-name-secret');
     expect(document.body).not.toHaveTextContent('sk-bar-name-123456');
+  });
+
+  it('评论刷新导致 spans 数组引用与对象更新时保留当前回放位置', async () => {
+    const user = userEvent.setup();
+    const initial = [
+      { ...spans[0], sequence: 0 },
+      { ...spans[1], sequence: 1 },
+      { ...spans[2], sequence: 2 },
+    ];
+    function Harness() {
+      const [items, setItems] = React.useState<Span[]>(initial);
+      return <>
+        <ReplayBar traceId="trace-1" spans={items} activeSpanId="s1" onActiveChange={vi.fn()} />
+        <button type="button" onClick={() => setItems((current) => current.map((span) => ({ ...span })))}>模拟评论后刷新</button>
+      </>;
+    }
+    render(<Harness />);
+    await user.click(screen.getByRole('button', { name: '下一步' }));
+    expect(screen.getByText('2 / 3')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '模拟评论后刷新' }));
+
+    expect(screen.getByText('2 / 3')).toBeInTheDocument();
+  });
+
+  it('traceId 改变时重置回放位置到第一步', async () => {
+    const user = userEvent.setup();
+    const first = [{ ...spans[0], sequence: 0 }, { ...spans[1], sequence: 1 }, { ...spans[2], sequence: 2 }];
+    const second = [
+      { ...spans[0], id: 't2-s1', sequence: 0 },
+      { ...spans[1], id: 't2-s2', sequence: 1 },
+    ];
+    const { rerender } = render(<ReplayBar traceId="trace-1" spans={first} onActiveChange={vi.fn()} />);
+    await user.click(screen.getByRole('button', { name: '下一步' }));
+    expect(screen.getByText('2 / 3')).toBeInTheDocument();
+
+    rerender(<ReplayBar traceId="trace-2" spans={second} onActiveChange={vi.fn()} />);
+
+    expect(screen.getByText('1 / 2')).toBeInTheDocument();
   });
 });

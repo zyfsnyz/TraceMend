@@ -23,6 +23,7 @@ export interface Trace {
   metadata: Record<string, JsonValue>;
   error: JsonValue;
   risk_count: number;
+  risk_severities?: string[];
   span_count: number;
   created_at?: string;
 }
@@ -92,6 +93,8 @@ export interface Finding {
   title: string;
   explanation: string;
   evidence: JsonValue;
+  feedback?: string | null;
+  feedback_note?: string | null;
   created_at: string;
 }
 

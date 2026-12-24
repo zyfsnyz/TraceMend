@@ -1,13 +1,12 @@
 import hashlib
 import math
 import re
-from collections import Counter
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
-from sqlalchemy import String, cast, func, or_, select
-from sqlalchemy.orm import selectinload
+from sqlalchemy import Float, String, cast, func, or_, select
+from sqlalchemy.orm import defer
 
 from .async_db import run_db
 from .audit import ensure_trace_not_running_replay, ingest, load_detail
@@ -15,8 +14,14 @@ from .llm_check import LLMCheckError, run_llm_check
 from .models import Comment, Finding, GatewayRoute, Span, Trace
 from .reports import render_markdown, render_pdf
 from .rules import run_rules
-from .schemas import CommentCreate, CommentPatch, IngestIn, TraceCommentIn
-from .serializers import comment_dict, finding_dict, span_dict, trace_dict
+from .schemas import (
+    CommentCreate,
+    CommentPatch,
+    FeedbackPatch,
+    IngestIn,
+    TraceCommentIn,
+)
+from .serializers import comment_dict, finding_dict, span_dict, trace_dict, trace_summary_dict
 from .usage import daily_token_usage
 
 router = APIRouter(prefix="/api")
@@ -58,6 +63,7 @@ def list_traces(
         pattern = f"%{q}%"
         filters.append(
             or_(
+                Trace.id.like(pattern),
                 Trace.name.like(pattern),
                 Trace.source.like(pattern),
                 Trace.model.like(pattern),
@@ -66,9 +72,13 @@ def list_traces(
             )
         )
     if status:
-        filters.append(Trace.status == status)
+        if status in {"error", "failed"}:
+            filters.append(Trace.status.in_(("error", "failed")))
+        else:
+            filters.append(Trace.status == status)
+    active_finding = or_(Finding.feedback.is_(None), Finding.feedback != "false_positive")
     if risk:
-        finding_query = select(Finding.id).where(Finding.trace_id == Trace.id)
+        finding_query = select(Finding.id).where(Finding.trace_id == Trace.id, active_finding)
         if risk == "none":
             filters.append(~finding_query.exists())
         elif risk == "any":
@@ -87,13 +97,54 @@ def list_traces(
         traces = session.scalars(
             select(Trace)
             .where(*filters)
-            .options(selectinload(Trace.spans), selectinload(Trace.findings))
+            .options(defer(Trace.input), defer(Trace.output))
             .order_by(Trace.created_at.desc(), Trace.id)
             .offset((page - 1) * page_size)
             .limit(page_size)
         ).all()
+        trace_ids = [trace.id for trace in traces]
+        span_counts = (
+            dict(
+                session.execute(
+                    select(Span.trace_id, func.count(Span.id))
+                    .where(Span.trace_id.in_(trace_ids))
+                    .group_by(Span.trace_id)
+                ).all()
+            )
+            if trace_ids
+            else {}
+        )
+        severity_rows = (
+            session.execute(
+                select(Finding.trace_id, Finding.severity)
+                .where(Finding.trace_id.in_(trace_ids), active_finding)
+                .distinct()
+            ).all()
+            if trace_ids
+            else []
+        )
+        severities_by_trace: dict[str, list[str]] = {}
+        for trace_id, severity in severity_rows:
+            severities_by_trace.setdefault(trace_id, []).append(severity)
+        risk_counts = dict(
+            session.execute(
+                select(Finding.trace_id, func.count(Finding.id))
+                .where(Finding.trace_id.in_(trace_ids), active_finding)
+                .group_by(Finding.trace_id)
+            ).all()
+            if trace_ids
+            else []
+        )
         return {
-            "items": [trace_dict(trace) for trace in traces],
+            "items": [
+                trace_summary_dict(
+                    trace,
+                    span_counts.get(trace.id, 0),
+                    risk_counts.get(trace.id, 0),
+                    severities_by_trace.get(trace.id, []),
+                )
+                for trace in traces
+            ],
             "total": total,
             "page": page,
             "page_size": page_size,
@@ -115,6 +166,18 @@ def get_trace(trace_id: str, request: Request):
             "findings": [finding_dict(finding) for finding in trace.findings],
             "comments": [comment_dict(comment) for comment in trace.comments],
         }
+
+
+@router.patch("/findings/{finding_id}/feedback")
+def update_finding_feedback(finding_id: str, payload: FeedbackPatch, request: Request):
+    with request.app.state.session_factory() as session:
+        finding = session.get(Finding, finding_id)
+        if finding is None:
+            raise HTTPException(status_code=404, detail="风险发现不存在")
+        finding.feedback = payload.feedback
+        finding.feedback_note = payload.note if payload.feedback else None
+        session.commit()
+        return finding_dict(finding)
 
 
 @router.post("/traces/{trace_id}/reanalyze")
@@ -154,9 +217,7 @@ def create_trace_comment(trace_id: str, payload: TraceCommentIn, request: Reques
 
 
 @router.post("/traces/{trace_id}/spans/{span_id}/comments", status_code=201)
-def create_span_comment(
-    trace_id: str, span_id: str, payload: CommentCreate, request: Request
-):
+def create_span_comment(trace_id: str, span_id: str, payload: CommentCreate, request: Request):
     with request.app.state.session_factory() as session:
         trace = session.get(Trace, trace_id)
         if trace is None:
@@ -234,9 +295,7 @@ def load_llm_check_input(session_factory, trace_id: str):
         return trace
 
 
-def record_llm_check_failure(
-    session_factory, trace_id: str, model_name: str, error: str
-) -> None:
+def record_llm_check_failure(session_factory, trace_id: str, model_name: str, error: str) -> None:
     with session_factory() as session:
         ensure_trace_not_running_replay(session, trace_id)
         trace = session.get(Trace, trace_id)
@@ -262,12 +321,27 @@ def store_llm_check_results(
         trace = load_detail(session, trace_id)
         if trace is None:
             raise HTTPException(status_code=404, detail="审计链路不存在")
+        prior_feedback: dict[tuple, list[tuple]] = {}
         for finding in list(trace.findings):
             if finding.source == "llm":
+                if finding.feedback:
+                    prior_feedback.setdefault(
+                        (finding.rule_code, finding.span_id, finding.title), []
+                    ).append((finding.feedback, finding.feedback_note))
                 session.delete(finding)
         session.flush()
+        valid_span_ids = {span.id for span in trace.spans}
         for item in findings:
-            trace.findings.append(Finding(id=str(uuid4()), trace_id=trace.id, source="llm", **item))
+            values = dict(item)
+            if values.get("span_id") not in valid_span_ids:
+                values["span_id"] = None
+            key = (values.get("rule_code"), values.get("span_id"), values.get("title"))
+            saved = prior_feedback.get(key)
+            if saved:
+                values["feedback"], values["feedback_note"] = saved.pop()
+            trace.findings.append(
+                Finding(id=str(uuid4()), trace_id=trace.id, source="llm", **values)
+            )
         trace.metadata_json = {
             **(trace.metadata_json or {}),
             "llm_check": {
@@ -319,44 +393,83 @@ async def llm_check_trace(trace_id: str, request: Request):
 @router.get("/stats")
 def get_stats(request: Request, days: int = Query(default=30, ge=1, le=3650)):
     cutoff = datetime.now(UTC) - timedelta(days=days)
+    occurred = func.coalesce(Trace.started_at, Trace.created_at)
+    window = occurred >= cutoff
     with request.app.state.session_factory() as session:
-        traces = session.scalars(
-            select(Trace)
-            .where(func.coalesce(Trace.started_at, Trace.created_at) >= cutoff)
-            .options(selectinload(Trace.spans), selectinload(Trace.findings))
+        total_traces, completed, errored, total_tokens, avg_duration = session.execute(
+            select(
+                func.count(Trace.id),
+                func.coalesce(func.sum(Trace.status == "completed"), 0),
+                func.coalesce(func.sum(Trace.status.in_(("error", "failed"))), 0),
+                func.coalesce(func.sum(Trace.total_tokens), 0),
+                func.coalesce(func.avg(Trace.duration_ms), 0),
+            ).where(window)
+        ).one()
+        active_finding = or_(Finding.feedback.is_(None), Finding.feedback != "false_positive")
+        risk_traces = (
+            session.scalar(
+                select(func.count(func.distinct(Finding.trace_id)))
+                .join(Trace, Trace.id == Finding.trace_id)
+                .where(window, active_finding)
+            )
+            or 0
+        )
+        total_findings = (
+            session.scalar(
+                select(func.count(Finding.id))
+                .join(Trace, Trace.id == Finding.trace_id)
+                .where(window, active_finding)
+            )
+            or 0
+        )
+        tool_calls = (
+            session.scalar(
+                select(func.count(Span.id))
+                .join(Trace, Trace.id == Span.trace_id)
+                .where(window, Span.kind == "tool")
+            )
+            or 0
+        )
+        daily_rows = session.execute(
+            select(func.date(occurred), func.count(Trace.id))
+            .where(window)
+            .group_by(func.date(occurred))
+            .order_by(func.date(occurred))
         ).all()
-        durations = [trace.duration_ms for trace in traces if trace.duration_ms is not None]
-        daily = Counter(
-            (trace.started_at or trace.created_at).date().isoformat() for trace in traces
-        )
-        models = Counter(trace.model or "未知模型" for trace in traces)
+        model_rows = session.execute(
+            select(func.coalesce(Trace.model, "未知模型"), func.count(Trace.id))
+            .where(window)
+            .group_by(func.coalesce(Trace.model, "未知模型"))
+        ).all()
         today_tokens = daily_token_usage(request.app.state.session_factory)
-        costs = []
-        for trace in traces:
-            gateway = (trace.metadata_json or {}).get("gateway", {})
-            cost = gateway.get("cost_usd", 0) if isinstance(gateway, dict) else 0
-            if isinstance(cost, (int, float)) and not isinstance(cost, bool):
-                costs.append(cost)
-        routes = session.scalars(select(GatewayRoute)).all()
-        open_circuits = sum(
-            request.app.state.circuits.is_open(route.id) for route in routes
+        total_cost = session.scalar(
+            select(
+                func.coalesce(
+                    func.sum(
+                        cast(func.json_extract(Trace.metadata_json, "$.gateway.cost_usd"), Float)
+                    ),
+                    0.0,
+                )
+            ).where(window)
         )
+        routes = session.scalars(select(GatewayRoute)).all()
+        open_circuits = sum(request.app.state.circuits.is_open(route.id) for route in routes)
         return {
-            "total_traces": len(traces),
-            "completed_traces": sum(trace.status == "completed" for trace in traces),
-            "error_traces": sum(trace.status in {"error", "failed"} for trace in traces),
-            "risk_traces": sum(bool(trace.findings) for trace in traces),
-            "total_findings": sum(len(trace.findings) for trace in traces),
-            "total_tokens": sum(trace.total_tokens or 0 for trace in traces),
-            "total_cost_usd": round(sum(costs), 10),
+            "total_traces": total_traces,
+            "completed_traces": completed,
+            "error_traces": errored,
+            "risk_traces": risk_traces,
+            "total_findings": total_findings,
+            "total_tokens": total_tokens,
+            "total_cost_usd": round(total_cost or 0.0, 10),
             "today_tokens": today_tokens,
             "daily_token_budget": request.app.state.settings.gateway_daily_token_budget,
             "active_routes": sum(route.enabled for route in routes),
             "open_circuits": open_circuits,
-            "avg_duration_ms": sum(durations) / len(durations) if durations else 0,
-            "tool_calls": sum(span.kind == "tool" for trace in traces for span in trace.spans),
-            "models": dict(models),
-            "daily": [{"date": date, "count": count} for date, count in sorted(daily.items())],
+            "avg_duration_ms": avg_duration if total_traces else 0,
+            "tool_calls": tool_calls,
+            "models": dict(model_rows),
+            "daily": [{"date": date, "count": count} for date, count in daily_rows if date],
         }
 
 
@@ -370,3 +483,15 @@ def delete_trace(trace_id: str, request: Request):
         session.delete(trace)
         session.commit()
     return Response(status_code=204)
+
+
+# Catch-all path routes are intentionally registered after every fixed
+# /traces/{trace_id}/... sub-route so IDs containing '/' remain addressable.
+@router.get("/traces/{trace_id:path}")
+def get_trace_by_path(trace_id: str, request: Request):
+    return get_trace(trace_id, request)
+
+
+@router.delete("/traces/{trace_id:path}", status_code=204)
+def delete_trace_by_path(trace_id: str, request: Request):
+    return delete_trace(trace_id, request)

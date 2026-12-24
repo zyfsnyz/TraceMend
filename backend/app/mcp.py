@@ -112,14 +112,35 @@ def persist_mcp(
         trace.input = payload
         trace.output = output
         trace.ended_at = ended_at
-        trace_started = trace.started_at
+        trace_started = trace.started_at or started_at
         if trace_started.tzinfo is None:
             trace_started = trace_started.replace(tzinfo=UTC)
-        trace.duration_ms = (ended_at - trace_started).total_seconds() * 1000
+        else:
+            trace_started = trace_started.astimezone(UTC)
+        trace.started_at = min(trace_started, started_at)
+        trace.duration_ms = (ended_at - trace.started_at).total_seconds() * 1000
         session.flush()
         session.expire(trace, ["spans", "findings"])
         run_rules(session, trace)
         session.commit()
+
+
+def parse_mcp_sse(raw: bytes) -> dict:
+    events = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("data:"):
+            data = line[5:].strip()
+            try:
+                item = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(item, dict):
+                events.append(item)
+    last_result = next(
+        (item for item in reversed(events) if "result" in item or "error" in item),
+        events[-1] if events else {},
+    )
+    return {**last_result, "events": events}
 
 
 @router.post("/mcp")
@@ -171,10 +192,14 @@ async def mcp_proxy(request: Request, path: str = ""):
             content={"detail": "MCP 上游网络错误"},
             headers={"X-AgentTrace-Id": trace_id},
         )
-    try:
-        output = upstream.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        output = {"content": upstream.content.decode(errors="replace")}
+    content_type = upstream.headers.get("content-type", "")
+    if "text/event-stream" in content_type.lower():
+        output = parse_mcp_sse(upstream.content)
+    else:
+        try:
+            output = upstream.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            output = {"content": upstream.content.decode(errors="replace")}
     await run_db(
         persist_mcp,
         request.app.state.session_factory,

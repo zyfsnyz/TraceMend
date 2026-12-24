@@ -1,6 +1,6 @@
 import { getAdminKey, UNAUTHORIZED_EVENT } from '../lib/adminKey';
 import type {
-  AppSettings, Comment, ConnectionTestResult, GatewayRoute, GatewayRouteInput,
+  AppSettings, Comment, ConnectionTestResult, Finding, GatewayRoute, GatewayRouteInput,
   GatewayRouteUpdate, ReplaySpanRequest, ReplaySpanResult, SettingsUpdate, Stats, TraceDetail, TraceFilters, TraceListResponse,
 } from './types';
 
@@ -92,6 +92,13 @@ export function replaySpan(
     method: 'POST',
     headers: { 'Idempotency-Key': idempotencyKey },
     body: JSON.stringify(payload),
+  });
+}
+
+export function patchFindingFeedback(id: string, feedback: 'false_positive' | null, note = ''): Promise<Finding> {
+  return apiFetch<Finding>(`/api/findings/${encodeURIComponent(id)}/feedback`, {
+    method: 'PATCH',
+    body: JSON.stringify({ feedback, note }),
   });
 }
 

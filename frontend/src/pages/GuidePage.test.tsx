@@ -55,3 +55,13 @@ describe('GuidePage 占位认证', () => {
     expect(curlCard).not.toHaveTextContent('"model":');
   });
 });
+
+describe('GuidePage 后端健康检查链接', () => {
+  it('指向后端豁免 ADMIN_KEY 的 /api/health，且 URL 不携带密钥参数', () => {
+    render(<MemoryRouter><GuidePage /></MemoryRouter>);
+
+    const link = screen.getByRole('link', { name: /检查后端连接/ });
+    expect(link).toHaveAttribute('href', '/api/health');
+    expect(link.getAttribute('href')).not.toMatch(/key|token|secret/i);
+  });
+});

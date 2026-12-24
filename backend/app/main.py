@@ -1,4 +1,5 @@
 import secrets
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
@@ -9,12 +10,17 @@ from sqlalchemy import text
 
 from . import config, models  # noqa: F401
 from .api import router
-from .db import Base, make_engine, make_session_factory
+from .async_db import run_db
+from .db import make_engine, make_session_factory
 from .gateway import CircuitRegistry
 from .gateway_api import router as gateway_router
 from .mcp import router as mcp_router
+from .migrations import run_migrations
 from .proxy import router as proxy_router
+from .proxy_security import ProxySecurityMiddleware
+from .replay import recover_replay_reservations
 from .replay import router as replay_router
+from .retention import prune_expired_traces
 from .settings_api import router as settings_router
 
 
@@ -23,11 +29,22 @@ def admin_key_matches(candidate: str, expected: str) -> bool:
     return secrets.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
 
 
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    settings = application.state.settings
+    session_factory = application.state.session_factory
+    # Process-local runs cannot survive a process restart: clear them all.
+    await run_db(recover_replay_reservations, session_factory, 0.0)
+    if settings.retention_days > 0:
+        await run_db(prune_expired_traces, session_factory, settings.retention_days)
+    yield
+
+
 def create_app() -> FastAPI:
     settings = config.Settings(_env_file=config.env_files())
     engine = make_engine(settings.db_url)
-    Base.metadata.create_all(engine)
-    application = FastAPI(title="TraceMend", version="0.2.0")
+    run_migrations(engine)
+    application = FastAPI(title="TraceMend", version="0.2.0", lifespan=lifespan)
     application.state.settings = settings
     application.state.env_path = config.PROJECT_ENV
     application.state.bootstrap_env_path = config.BOOTSTRAP_ENV
@@ -76,11 +93,13 @@ def create_app() -> FastAPI:
             return JSONResponse(status_code=401, content={"detail": "管理密钥无效"})
         return await call_next(request)
 
+    application.add_middleware(ProxySecurityMiddleware)
+
     @application.get("/api/health")
     def health():
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
-        return {"status": "ok", "database": "ok", "version": "0.1.0"}
+        return {"status": "ok", "database": "ok", "version": application.version}
 
     return application
 

@@ -21,7 +21,10 @@ def stable_id(label: str) -> str:
 
 
 def moment(offset_ms: int) -> str:
-    base = datetime(2026, 11, 11, 2, 0, tzinfo=UTC)
+    # Keep demo rows inside the 30-day overview window regardless of run date.
+    base = (datetime.now(UTC) - timedelta(days=1)).replace(
+        hour=2, minute=0, second=0, microsecond=0
+    )
     return (base + timedelta(milliseconds=offset_ms)).isoformat().replace("+00:00", "Z")
 
 

@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom';
 import { replaySpan } from '../api/client';
 import type { ReplayOverrides, ReplaySpanResult, Span } from '../api/types';
 import { stringifySafe } from '../lib/sensitive';
+import { createUuidV4 } from '../lib/uuid';
 
 interface ReplayStudioProps {
   traceId: string;
@@ -98,7 +99,7 @@ export function ReplayStudio({ traceId, span }: ReplayStudioProps) {
     if (!confirmed || pendingRef.current || result) return;
     const generation = generationRef.current;
     const requestToken = ++requestTokenRef.current;
-    const requestKey = idempotencyKey ?? crypto.randomUUID();
+    const requestKey = idempotencyKey ?? createUuidV4();
     if (!idempotencyKey) setIdempotencyKey(requestKey);
     pendingRef.current = true;
     setPending(true);

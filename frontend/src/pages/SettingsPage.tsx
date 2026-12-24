@@ -40,8 +40,24 @@ function emptyRoute(base: string): GatewayRouteInput {
   };
 }
 
+const NON_SECRET_FIELDS = [
+  'default_upstream_base',
+  'default_upstream_model',
+  'default_mcp_upstream',
+  'enable_llm_check',
+  'check_model_base',
+  'check_model_name',
+  'check_model_timeout',
+  'gateway_daily_token_budget',
+  'gateway_failure_threshold',
+  'gateway_cooldown_seconds',
+  'default_input_price_per_million',
+  'default_output_price_per_million',
+] as const;
+
 export function SettingsPage() {
   const [form, setForm] = useState<AppSettings | null>(null);
+  const [snapshot, setSnapshot] = useState<AppSettings | null>(null);
   const [routes, setRoutes] = useState<GatewayRoute[]>([]);
   const [secrets, setSecrets] = useState({ default_upstream_key: '', default_mcp_key: '', check_model_key: '' });
   const [loading, setLoading] = useState(true);
@@ -52,6 +68,7 @@ export function SettingsPage() {
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingUpstreamBase, setEditingUpstreamBase] = useState<string | null>(null);
   const [routeForm, setRouteForm] = useState<GatewayRouteInput>(emptyRoute(''));
   const [clearRouteKey, setClearRouteKey] = useState(false);
 
@@ -59,8 +76,9 @@ export function SettingsPage() {
     setLoading(true); setError('');
     try {
       const [settingsData, routeData] = await Promise.all([getSettings(), getGatewayRoutes()]);
-      setForm(settingsData); setRoutes(routeData.items);
-      setRouteForm((current) => ({ ...current, upstream_base: current.upstream_base || settingsData.default_upstream_base }));
+      setForm(settingsData); setSnapshot(settingsData); setRoutes(routeData.items);
+      const fallbackBase = settingsData.default_upstream_base.includes('=REDACTED') ? '' : settingsData.default_upstream_base;
+      setRouteForm((current) => ({ ...current, upstream_base: current.upstream_base || fallbackBase }));
     } catch (reason) { setError(reason instanceof Error ? reason.message : '未知错误'); }
     finally { setLoading(false); }
   }, []);
@@ -73,27 +91,21 @@ export function SettingsPage() {
 
   const persist = useCallback(async (): Promise<AppSettings | null> => {
     if (!form) return null;
-    const payload: SettingsUpdate = {
-      default_upstream_base: form.default_upstream_base,
-      default_upstream_model: form.default_upstream_model,
-      default_mcp_upstream: form.default_mcp_upstream,
-      enable_llm_check: form.enable_llm_check,
-      check_model_base: form.check_model_base,
-      check_model_name: form.check_model_name,
-      check_model_timeout: form.check_model_timeout,
-      gateway_daily_token_budget: form.gateway_daily_token_budget,
-      gateway_failure_threshold: form.gateway_failure_threshold,
-      gateway_cooldown_seconds: form.gateway_cooldown_seconds,
-      default_input_price_per_million: form.default_input_price_per_million,
-      default_output_price_per_million: form.default_output_price_per_million,
-    };
+    const payload: SettingsUpdate = {};
+    if (snapshot) {
+      for (const key of NON_SECRET_FIELDS) {
+        if (form[key] !== snapshot[key]) {
+          (payload as Record<string, unknown>)[key] = form[key];
+        }
+      }
+    }
     if (secrets.default_upstream_key) payload.default_upstream_key = secrets.default_upstream_key;
     if (secrets.default_mcp_key) payload.default_mcp_key = secrets.default_mcp_key;
     if (secrets.check_model_key) payload.check_model_key = secrets.check_model_key;
     const saved = await saveSettings(payload);
-    setForm(saved); setSecrets({ default_upstream_key: '', default_mcp_key: '', check_model_key: '' });
+    setForm(saved); setSnapshot(saved); setSecrets({ default_upstream_key: '', default_mcp_key: '', check_model_key: '' });
     return saved;
-  }, [form, secrets]);
+  }, [form, snapshot, secrets]);
 
   const handleSave = async () => {
     setSaving(true); setNotice(null);
@@ -116,7 +128,7 @@ export function SettingsPage() {
     setSaving(true); setNotice(null);
     try {
       const saved = await saveSettings({ [field]: '' });
-      setForm(saved); setNotice({ ok: true, text: '已清除本地密钥配置。' });
+      setForm(saved); setSnapshot(saved); setNotice({ ok: true, text: '已清除本地密钥配置。' });
     } catch (reason) { setNotice({ ok: false, text: reason instanceof Error ? reason.message : '清除失败' }); }
     finally { setSaving(false); }
   };
@@ -125,22 +137,29 @@ export function SettingsPage() {
     if (!form) return;
     setEditingId(route?.id ?? null);
     setClearRouteKey(false);
-    setRouteForm(route ? {
-      name: route.name, match_model: route.match_model, target_model: route.target_model,
-      upstream_base: route.upstream_base, api_key: '', priority: route.priority, enabled: route.enabled,
-      input_price_per_million: route.input_price_per_million, output_price_per_million: route.output_price_per_million,
-    } : emptyRoute(form.default_upstream_base));
+    if (route) {
+      setEditingUpstreamBase(route.upstream_base);
+      setRouteForm({
+        name: route.name, match_model: route.match_model, target_model: route.target_model,
+        upstream_base: route.upstream_base, api_key: '', priority: route.priority, enabled: route.enabled,
+        input_price_per_million: route.input_price_per_million, output_price_per_million: route.output_price_per_million,
+      });
+    } else {
+      setEditingUpstreamBase(null);
+      setRouteForm(emptyRoute(form.default_upstream_base.includes('=REDACTED') ? '' : form.default_upstream_base));
+    }
     setEditorOpen(true); setNotice(null);
   };
 
   const submitRoute = async () => {
     setRouteBusy('editor'); setNotice(null);
     try {
-      const payload = { ...routeForm };
+      const payload: Partial<GatewayRouteInput> = { ...routeForm };
       if (editingId && clearRouteKey && !payload.api_key) payload.api_key = '';
       else if (!payload.api_key) delete payload.api_key;
+      if (editingId && routeForm.upstream_base === editingUpstreamBase) delete payload.upstream_base;
       if (editingId) await updateGatewayRoute(editingId, payload);
-      else await createGatewayRoute(payload);
+      else await createGatewayRoute(payload as GatewayRouteInput);
       setEditorOpen(false); setEditingId(null);
       setNotice({ ok: true, text: editingId ? '路由规则已更新。' : '路由规则已创建，新请求会按优先级匹配。' });
       await load();

@@ -8,7 +8,6 @@ __pycache__/
 .ruff_cache/
 .venv/
 venv/
-/backend/uv.lock
 
 # Local data and secrets
 .env

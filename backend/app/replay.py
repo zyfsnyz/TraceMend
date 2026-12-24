@@ -3,13 +3,14 @@ import json
 import re
 from contextlib import suppress
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from difflib import SequenceMatcher, unified_diff
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import anyio
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Request
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from .async_db import run_db
@@ -17,6 +18,7 @@ from .audit import begin_write_transaction, load_detail
 from .gateway import gateway_metadata, load_candidates
 from .models import ReplayReservation, Span, Trace
 from .proxy import (
+    ReplayOwnershipLostError,
     SSEAccumulator,
     attempt_info,
     close_attempt_resources,
@@ -210,14 +212,34 @@ def comparison_source(source: Span | dict) -> dict:
     }
 
 
+def comparable_tool_calls(value: object) -> list[dict]:
+    """Compare tool names and parsed arguments, ignoring volatile provider call IDs."""
+    if not isinstance(value, list):
+        return []
+    normalized = []
+    for call in value:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict):
+            normalized.append({"name": None, "arguments": call})
+            continue
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError:
+                pass
+        normalized.append({"name": function.get("name"), "arguments": arguments})
+    return normalized
+
+
 def build_comparison(source: dict, output: object, status: str) -> dict:
     message = output_message(output)
     original_content = source["content"]
     replay_content = message.get("content") or ""
     original_reasoning = source["reasoning"]
     replay_reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
-    original_tools = source["tool_calls"]
-    replay_tools = message.get("tool_calls") or []
+    original_tools = comparable_tool_calls(source["tool_calls"])
+    replay_tools = comparable_tool_calls(message.get("tool_calls"))
     content_equal = original_content == replay_content
     reasoning_equal = original_reasoning == replay_reasoning
     tool_calls_equal = original_tools == replay_tools
@@ -227,9 +249,7 @@ def build_comparison(source: dict, output: object, status: str) -> dict:
         fromfile="原始输出",
         tofile="重放输出",
     )
-    content_diff = "".join(
-        line if line.endswith("\n") else f"{line}\n" for line in diff_lines
-    )
+    content_diff = "".join(line if line.endswith("\n") else f"{line}\n" for line in diff_lines)
     return {
         "status": (
             "failed"
@@ -265,6 +285,30 @@ def replay_response(session, replay_trace_id: str, source_span_data: dict) -> di
     }
 
 
+def _assert_reservation_identity(
+    reservation: ReplayReservation,
+    *,
+    trace_id: str,
+    span_id: str,
+    fingerprint: str,
+) -> None:
+    if (
+        reservation.request_fingerprint != fingerprint
+        or reservation.source_trace_id != trace_id
+        or reservation.source_span_id != span_id
+    ):
+        raise HTTPException(status_code=409, detail="该幂等键已用于不同的重放请求或来源")
+
+
+def _is_reclaimable_failure(reservation: ReplayReservation) -> bool:
+    error = reservation.error if isinstance(reservation.error, dict) else {}
+    return (
+        reservation.status == "failed"
+        and not reservation.response_json
+        and error.get("type") == "ReplayLeaseExpired"
+    )
+
+
 def validate_reservation(
     reservation: ReplayReservation,
     *,
@@ -298,6 +342,7 @@ def store_reservation_snapshot(
     status: str,
     response: dict,
     error: object = None,
+    owner_token: str | None = None,
 ) -> None:
     """Persist the exact response snapshot that later retries must replay."""
     with session_factory() as session:
@@ -305,6 +350,10 @@ def store_reservation_snapshot(
         reservation = session.get(ReplayReservation, replay_trace_id)
         if reservation is None:
             raise RuntimeError("重放预留记录不存在")
+        if owner_token is not None and (
+            reservation.owner_token != owner_token or reservation.status != "running"
+        ):
+            raise ReplayOwnershipLostError("重放预留已被其他执行接管")
         reservation.status = status
         reservation.response_json = deepcopy(response)
         reservation.error = deepcopy(error)
@@ -312,12 +361,55 @@ def store_reservation_snapshot(
         session.commit()
 
 
-def mark_reservation_failed(session_factory, replay_trace_id: str, error: dict) -> None:
+def recover_replay_reservations(
+    session_factory,
+    lease_seconds: float = 1800,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Expire orphaned running reservations; startup passes lease_seconds=0."""
+    now = now or datetime.now(UTC)
+    cutoff = now - timedelta(seconds=max(0, lease_seconds))
+    recovered = 0
+    with session_factory() as session:
+        begin_write_transaction(session)
+        running = session.scalars(
+            select(ReplayReservation).where(ReplayReservation.status == "running")
+        ).all()
+        for reservation in running:
+            touched = _utc(reservation.updated_at or reservation.created_at) or now
+            if lease_seconds > 0 and touched > cutoff:
+                continue
+            error = {
+                "type": "ReplayLeaseExpired",
+                "message": "重放执行中断或超过租约时间，已标记失败并释放",
+            }
+            reservation.status = "failed"
+            reservation.error = deepcopy(error)
+            reservation.owner_token = None
+            reservation.updated_at = now
+            trace = session.get(Trace, reservation.idempotency_key)
+            if trace is not None and trace.status == "running":
+                trace.status = "failed"
+                trace.error = deepcopy(error)
+                trace.ended_at = now
+                started = _utc(trace.started_at) or now
+                trace.duration_ms = max(0.0, (now - started).total_seconds() * 1000)
+            recovered += 1
+        session.commit()
+    return recovered
+
+
+def mark_reservation_failed(
+    session_factory, replay_trace_id: str, error: dict, *, owner_token: str | None = None
+) -> None:
     """Best-effort terminal failed reservation when no response snapshot exists."""
     with session_factory() as session:
         begin_write_transaction(session)
         reservation = session.get(ReplayReservation, replay_trace_id)
         if reservation is None:
+            return
+        if owner_token is not None and reservation.owner_token != owner_token:
             return
         reservation.status = "failed"
         reservation.error = deepcopy(error)
@@ -406,11 +498,20 @@ def persist_failed_reservation(
     comparison: dict,
     error: dict,
     started_at: datetime,
+    owner_token: str | None = None,
 ) -> None:
-    """Best-effort terminal failed record so a stuck reservation can be retried."""
+    """Best-effort terminal failed record for a replay owned by this execution."""
     ended_at = datetime.now(UTC)
     with session_factory() as session:
         begin_write_transaction(session)
+        if owner_token is not None:
+            reservation = session.get(ReplayReservation, replay_trace_id)
+            if (
+                reservation is None
+                or reservation.owner_token != owner_token
+                or reservation.status != "running"
+            ):
+                raise ReplayOwnershipLostError("重放预留已被其他执行接管")
         trace = session.get(Trace, replay_trace_id)
         if trace is None:
             trace = Trace(
@@ -472,6 +573,11 @@ async def replay_span(
     settings = request.app.state.settings
     session_factory = request.app.state.session_factory
     circuits = request.app.state.circuits
+    await run_db(
+        recover_replay_reservations,
+        session_factory,
+        float(getattr(settings, "replay_lease_seconds", 1800)),
+    )
     overrides = payload.overrides.model_dump(exclude_unset=True)
     fingerprint = request_fingerprint(trace_id, span_id, payload)
     replay_trace_id = str(idempotency_key)
@@ -479,18 +585,24 @@ async def replay_span(
     with session_factory() as session:
         reservation = session.get(ReplayReservation, replay_trace_id)
         if reservation is not None:
-            validate_reservation(
+            _assert_reservation_identity(
                 reservation,
                 trace_id=trace_id,
                 span_id=span_id,
                 fingerprint=fingerprint,
             )
-            return deepcopy(reservation.response_json)
-
+            if not _is_reclaimable_failure(reservation):
+                validate_reservation(
+                    reservation,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    fingerprint=fingerprint,
+                )
+                return deepcopy(reservation.response_json)
         # No server reservation exists. A Trace already occupying this UUID was
         # created by arbitrary ingest, not by a genuine replay: reject without
         # loading the source, contacting upstream, or reflecting its contents.
-        if session.get(Trace, replay_trace_id) is not None:
+        elif session.get(Trace, replay_trace_id) is not None:
             raise HTTPException(status_code=409, detail="幂等键已被其他请求占用")
 
         trace = session.get(Trace, trace_id)
@@ -502,22 +614,16 @@ async def replay_span(
         if span.kind != "llm":
             raise HTTPException(status_code=409, detail="只能重放 LLM Span")
         replay_input, request_source = reconstruct_replay_input(trace, span)
-        requested_model = current_requested_model(
-            trace, span, replay_input, overrides, settings
-        )
-        candidates = load_candidates(
-            session, settings, request.app.state.env_path, requested_model
-        )
+        requested_model = current_requested_model(trace, span, replay_input, overrides, settings)
+        candidates = load_candidates(session, settings, request.app.state.env_path, requested_model)
         source_span_data = span_dict(span)
         source_comparison = comparison_source(source_span_data)
 
         if all(circuits.is_open(candidate.circuit_key) for candidate in candidates):
-            raise HTTPException(
-                status_code=503, detail="所有匹配路由均处于熔断冷却期，请稍后再试"
-            )
+            raise HTTPException(status_code=503, detail="所有匹配路由均处于熔断冷却期，请稍后再试")
 
     budget = settings.gateway_daily_token_budget
-    if budget and daily_token_usage(session_factory) >= budget:
+    if budget and await run_db(daily_token_usage, session_factory) >= budget:
         raise HTTPException(status_code=429, detail="每日 Token 预算已用尽，请调整预算或明日再试")
 
     replay_input.update(overrides)
@@ -532,16 +638,11 @@ async def replay_span(
         "request_fingerprint": fingerprint,
     }
 
+    owner_token = uuid4().hex
+
     def reserve_run() -> None:
         with session_factory() as session:
             begin_write_transaction(session)
-            reservation = ReplayReservation(
-                idempotency_key=replay_trace_id,
-                request_fingerprint=fingerprint,
-                source_trace_id=trace_id,
-                source_span_id=span_id,
-                status="running",
-            )
             run = Trace(
                 id=replay_trace_id,
                 parent_id=trace_id,
@@ -549,10 +650,40 @@ async def replay_span(
                 source="replay",
                 status="running",
                 model=requested_model,
-                input=replay_input,
+                input=deepcopy(replay_input),
                 started_at=started_at,
                 tags=["replay"],
-                metadata_json={"replay": lineage},
+                metadata_json={"replay": deepcopy(lineage)},
+            )
+            existing = session.get(ReplayReservation, replay_trace_id)
+            if existing is not None:
+                _assert_reservation_identity(
+                    existing,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    fingerprint=fingerprint,
+                )
+                if not _is_reclaimable_failure(existing):
+                    raise HTTPException(status_code=409, detail="幂等键已被其他请求占用")
+                abandoned = session.get(Trace, replay_trace_id)
+                if abandoned is not None:
+                    session.delete(abandoned)
+                    session.flush()
+                existing.status = "running"
+                existing.owner_token = owner_token
+                existing.error = None
+                existing.response_json = None
+                existing.updated_at = datetime.now(UTC)
+                session.add(run)
+                session.commit()
+                return
+            reservation = ReplayReservation(
+                idempotency_key=replay_trace_id,
+                request_fingerprint=fingerprint,
+                source_trace_id=trace_id,
+                source_span_id=span_id,
+                status="running",
+                owner_token=owner_token,
             )
             session.add_all([reservation, run])
             try:
@@ -577,9 +708,7 @@ async def replay_span(
             status_code = result["status_code"]
             if result["success"]:
                 circuits.record_success(candidate.circuit_key)
-                attempts.append(
-                    {**info, "outcome": "success", "status_code": status_code}
-                )
+                attempts.append({**info, "outcome": "success", "status_code": status_code})
                 final = result
                 break
             retryable = status_code is None or retryable_upstream(status_code)
@@ -590,11 +719,7 @@ async def replay_span(
                     settings.gateway_cooldown_seconds,
                 )
             # Once an SSE stream produced bytes it cannot be replayed transparently.
-            retry = (
-                index + 1 < len(candidates)
-                and retryable
-                and not result["stream_started"]
-            )
+            retry = index + 1 < len(candidates) and retryable and not result["stream_started"]
             entry = {
                 **info,
                 "outcome": "retry" if retry else "error",
@@ -608,15 +733,11 @@ async def replay_span(
             if not retry:
                 break
         if final is None:
-            raise HTTPException(
-                status_code=503, detail="所有匹配路由均处于熔断冷却期，请稍后再试"
-            )
+            raise HTTPException(status_code=503, detail="所有匹配路由均处于熔断冷却期，请稍后再试")
 
         status = "completed" if final["success"] else "failed"
         output = final["output"]
-        gateway = gateway_metadata(
-            final["candidate"], settings, requested_model, attempts, output
-        )
+        gateway = gateway_metadata(final["candidate"], settings, requested_model, attempts, output)
         comparison = build_comparison(source_comparison, output, status)
         await run_db(
             persist_openai_trace,
@@ -637,6 +758,7 @@ async def replay_span(
                 "metadata": {"replay": {"comparison": comparison}},
             },
             upstream_status=final["status_code"],
+            replay_owner_token=owner_token,
         )
         with session_factory() as session:
             response = replay_response(session, replay_trace_id, source_span_data)
@@ -649,6 +771,7 @@ async def replay_span(
             status=status,
             response=response,
             error=final["error"],
+            owner_token=owner_token,
         )
         return deepcopy(response)
     except BaseException as exc:
@@ -673,6 +796,7 @@ async def replay_span(
                     comparison=build_comparison(source_comparison, None, "failed"),
                     error=failure,
                     started_at=started_at,
+                    owner_token=owner_token,
                 )
             snapshot_stored = False
             with suppress(Exception):
@@ -680,8 +804,7 @@ async def replay_span(
                     failed_trace = load_detail(session, replay_trace_id)
                     failed_response = (
                         replay_response(session, replay_trace_id, source_span_data)
-                        if failed_trace is not None
-                        and failed_trace.status in {"failed", "error"}
+                        if failed_trace is not None and failed_trace.status in {"failed", "error"}
                         else None
                     )
                 if failed_response is not None:
@@ -692,11 +815,20 @@ async def replay_span(
                         status="failed",
                         response=failed_response,
                         error=failure,
+                        owner_token=owner_token,
                     )
                     snapshot_stored = True
             if not snapshot_stored:
                 # A terminal reservation without a snapshot correctly answers 409;
                 # never fabricate a successful response after a failed commit.
                 with suppress(Exception):
-                    await run_db(mark_reservation_failed, session_factory, replay_trace_id, failure)
+                    await run_db(
+                        mark_reservation_failed,
+                        session_factory,
+                        replay_trace_id,
+                        failure,
+                        owner_token=owner_token,
+                    )
+        if isinstance(exc, ReplayOwnershipLostError):
+            raise HTTPException(status_code=409, detail="重放预留已被新的执行接管") from None
         raise

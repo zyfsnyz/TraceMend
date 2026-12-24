@@ -8,10 +8,14 @@ services:
       AGENTTRACE_BOOTSTRAP_ENV: /run/agenttrace/bootstrap.env
       DB_URL: sqlite:////data/agenttrace.db
       ADMIN_KEY: ${ADMIN_KEY:-}
+      PROXY_API_KEY: ${PROXY_API_KEY:-}
+      UPSTREAM_ALLOWLIST: ${UPSTREAM_ALLOWLIST:-}
+      TRUSTED_HOSTS: ${TRUSTED_HOSTS:-localhost,127.0.0.1}
+      RETENTION_DAYS: ${RETENTION_DAYS:-0}
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
-      - ./data:/data
+      - tracemend-data:/data
       - ./.env:/run/agenttrace/bootstrap.env:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).read()"]
@@ -29,10 +33,14 @@ services:
       backend:
         condition: service_healthy
     ports:
-      - "127.0.0.1:3000:80"
+      - "127.0.0.1:3000:8080"
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
       interval: 10s
       timeout: 4s
       retries: 6
     restart: unless-stopped
+
+volumes:
+  tracemend-data:
+    name: tracemend-data

@@ -44,4 +44,21 @@ describe('OverviewPage 真实统计契约', () => {
     expect(trend).toHaveTextContent('2026-11-11：4 条链路');
     expect(trend.outerHTML).not.toMatch(/NaN|Infinity/);
   });
+
+  it('最近链路的链接对 trace.id 做 encodeURIComponent', async () => {
+    const trickyId = 'ov/trace?a=1#b 中';
+    vi.mocked(getTraces).mockResolvedValue({
+      items: [{
+        id: trickyId, name: '总览特殊链路', source: 'test', status: 'completed', model: null,
+        input: null, output: null, started_at: '2026-11-11T10:00:00Z', ended_at: null, duration_ms: 5,
+        prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, tags: [], metadata: {}, error: null,
+        risk_count: 0, span_count: 0,
+      }],
+      total: 1, page: 1, page_size: 6, pages: 1,
+    });
+    render(<MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}><OverviewPage /></MemoryRouter>);
+
+    const link = await screen.findByRole('link', { name: /总览特殊链路/ });
+    expect(link).toHaveAttribute('href', `/traces/${encodeURIComponent(trickyId)}`);
+  });
 });

@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
 
@@ -47,6 +47,9 @@ class Trace(Base):
 
 class Span(Base):
     __tablename__ = "spans"
+    __table_args__ = (
+        Index("ix_spans_budget_usage", "kind", "started_at", "total_tokens", "trace_id"),
+    )
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
     trace_id: Mapped[str] = mapped_column(ForeignKey("traces.id", ondelete="CASCADE"), index=True)
@@ -74,12 +77,8 @@ class Span(Base):
     metadata_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict)
 
     trace: Mapped[Trace] = relationship(back_populates="spans")
-    findings: Mapped[list["Finding"]] = relationship(
-        back_populates="span", passive_deletes=True
-    )
-    comments: Mapped[list["Comment"]] = relationship(
-        back_populates="span", passive_deletes=True
-    )
+    findings: Mapped[list["Finding"]] = relationship(back_populates="span", passive_deletes=True)
+    comments: Mapped[list["Comment"]] = relationship(back_populates="span", passive_deletes=True)
 
 
 class Finding(Base):
@@ -97,6 +96,8 @@ class Finding(Base):
     title: Mapped[str] = mapped_column(String)
     explanation: Mapped[str] = mapped_column(Text)
     evidence: Mapped[Any] = mapped_column(JSON, default=dict)
+    feedback: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    feedback_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
     trace: Mapped[Trace] = relationship(back_populates="findings")
@@ -159,6 +160,7 @@ class ReplayReservation(Base):
     status: Mapped[str] = mapped_column(String, default="running", index=True)
     response_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     error: Mapped[Any] = mapped_column(JSON, nullable=True)
+    owner_token: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now

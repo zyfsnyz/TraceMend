@@ -1,4 +1,5 @@
 from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from factories import trace_payload
@@ -6,10 +7,13 @@ from factories import trace_payload
 
 @pytest.mark.asyncio
 async def test_stats_aggregate_audit_metrics(client):
+    now = datetime.now(UTC)
+    day1 = (now - timedelta(days=2)).replace(hour=8, minute=0, second=0, microsecond=0)
+    day2 = (now - timedelta(days=3)).replace(hour=8, minute=0, second=0, microsecond=0)
     first = deepcopy(trace_payload("stats-1"))
     first["trace"].update(
-        started_at="2026-11-11T08:00:00Z",
-        ended_at="2026-11-11T08:00:02Z",
+        started_at=day1.isoformat().replace("+00:00", "Z"),
+        ended_at=(day1 + timedelta(seconds=2)).isoformat().replace("+00:00", "Z"),
         total_tokens=15,
         prompt_tokens=10,
         completion_tokens=5,
@@ -20,8 +24,8 @@ async def test_stats_aggregate_audit_metrics(client):
     second = deepcopy(trace_payload("stats-2"))
     second["trace"].update(
         status="failed",
-        started_at="2026-11-10T08:00:00Z",
-        ended_at="2026-11-10T08:00:01Z",
+        started_at=day2.isoformat().replace("+00:00", "Z"),
+        ended_at=(day2 + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
         total_tokens=5,
     )
     second["spans"] = [

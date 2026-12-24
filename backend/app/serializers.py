@@ -15,7 +15,8 @@ def iso(value: datetime | None) -> str | None:
 def trace_dict(
     trace: Trace, span_count: int | None = None, risk_count: int | None = None
 ) -> dict[str, Any]:
-    metadata = trace.metadata_json or {}
+    raw_metadata = trace.metadata_json or {}
+    metadata = {k: v for k, v in raw_metadata.items() if not k.startswith("_proxy_")}
     gateway = metadata.get("gateway", {})
     estimated_cost = gateway.get("cost_usd", 0) if isinstance(gateway, dict) else 0
     if not isinstance(estimated_cost, (int, float)) or isinstance(estimated_cost, bool):
@@ -41,7 +42,22 @@ def trace_dict(
         "error": trace.error,
         "created_at": iso(trace.created_at),
         "span_count": len(trace.spans) if span_count is None else span_count,
-        "risk_count": len(trace.findings) if risk_count is None else risk_count,
+        "risk_count": (
+            sum(f.feedback != "false_positive" for f in trace.findings)
+            if risk_count is None
+            else risk_count
+        ),
+    }
+
+
+def trace_summary_dict(
+    trace: Trace, span_count: int, risk_count: int, risk_severities: list[str]
+) -> dict[str, Any]:
+    return {
+        **trace_dict(trace, span_count=span_count, risk_count=risk_count),
+        "input": None,
+        "output": None,
+        "risk_severities": sorted(set(risk_severities)),
     }
 
 
@@ -84,6 +100,8 @@ def finding_dict(finding: Finding) -> dict[str, Any]:
         "title": finding.title,
         "explanation": finding.explanation,
         "evidence": finding.evidence,
+        "feedback": finding.feedback,
+        "feedback_note": finding.feedback_note,
         "created_at": iso(finding.created_at),
     }
 

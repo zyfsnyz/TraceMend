@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 from fastapi import HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session, selectinload
@@ -46,9 +48,19 @@ SPAN_FIELDS = {
 }
 
 
+def as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
 def duration_ms(started_at, ended_at, explicit: float | None) -> float | None:
     if explicit is not None:
         return explicit
+    started_at = as_utc(started_at)
+    ended_at = as_utc(ended_at)
     if started_at is not None and ended_at is not None:
         return (ended_at - started_at).total_seconds() * 1000
     return None
@@ -56,20 +68,28 @@ def duration_ms(started_at, ended_at, explicit: float | None) -> float | None:
 
 def apply_trace(trace: Trace, data: TraceIn) -> None:
     for field in TRACE_FIELDS:
-        setattr(trace, field, getattr(data, field))
+        value = getattr(data, field)
+        if field in {"started_at", "ended_at"}:
+            value = as_utc(value)
+        setattr(trace, field, value)
     trace.metadata_json = data.metadata
-    trace.duration_ms = duration_ms(data.started_at, data.ended_at, data.duration_ms)
+    started_at, ended_at = as_utc(data.started_at), as_utc(data.ended_at)
+    trace.duration_ms = duration_ms(started_at, ended_at, data.duration_ms)
 
 
 def apply_span(span: Span, data: SpanIn) -> None:
     for field in SPAN_FIELDS:
-        setattr(span, field, getattr(data, field))
+        value = getattr(data, field)
+        if field in {"started_at", "ended_at"}:
+            value = as_utc(value)
+        setattr(span, field, value)
     span.metadata_json = data.metadata
-    span.duration_ms = duration_ms(data.started_at, data.ended_at, data.duration_ms)
+    started_at, ended_at = as_utc(data.started_at), as_utc(data.ended_at)
+    span.duration_ms = duration_ms(started_at, ended_at, data.duration_ms)
 
 
-def make_span(data: SpanIn, trace_id: str) -> Span:
-    span = Span(id=data.id, trace_id=trace_id)
+def make_span(data: SpanIn, trace_id: str, storage_id: str | None = None) -> Span:
+    span = Span(id=storage_id or data.id, trace_id=trace_id)
     apply_span(span, data)
     return span
 
@@ -93,6 +113,10 @@ def ensure_trace_id_not_running_replay(session_factory, trace_id: str) -> None:
         ensure_trace_not_running_replay(session, trace_id)
 
 
+def scoped_span_id(trace_id: str, external_id: str) -> str:
+    return f"{trace_id}::span::{external_id}"
+
+
 def ingest(session: Session, payload: IngestIn) -> tuple[Trace, int]:
     ensure_trace_not_running_replay(session, payload.trace.id)
     trace = session.get(Trace, payload.trace.id)
@@ -100,17 +124,64 @@ def ingest(session: Session, payload: IngestIn) -> tuple[Trace, int]:
         trace = Trace(id=payload.trace.id)
         session.add(trace)
     apply_trace(trace, payload.trace)
-    existing = {span.id: span for span in trace.spans}
-    incoming_ids = {span.id for span in payload.spans}
-    for span_id, span in existing.items():
-        if span_id not in incoming_ids:
+    ordered = sorted(payload.spans, key=lambda item: item.sequence)
+    existing_list = list(trace.spans)
+    claimed_ids: set[int] = set()
+    matches: dict[int, Span] = {}
+
+    for index, data in enumerate(ordered):
+        prefix = scoped_span_id(trace.id, data.id)
+        for span in existing_list:
+            if id(span) in claimed_ids:
+                continue
+            if span.id == data.id or span.id == prefix or span.id.startswith(prefix + "::"):
+                matches[index] = span
+                claimed_ids.add(id(span))
+                break
+
+    # Remove spans omitted by the update by their *stored* identity, so aliased
+    # collision IDs are not mistaken for absent client IDs.
+    for span in existing_list:
+        if id(span) not in claimed_ids:
             trace.spans.remove(span)
-    for data in sorted(payload.spans, key=lambda item: item.sequence):
-        span = existing.get(data.id)
-        if span is None:
-            trace.spans.append(make_span(data, trace.id))
+
+    used_storage_ids = {span.id for span in existing_list}
+    id_map: dict[str, str] = {}
+    resolved: list[tuple[Span, SpanIn]] = []
+    for index, data in enumerate(ordered):
+        span = matches.get(index)
+        storage_id = span.id if span is not None else None
+        if storage_id is None:
+            candidate = data.id
+            other = session.get(Span, candidate) if candidate not in used_storage_ids else None
+            if candidate in used_storage_ids or (other is not None and other.trace_id != trace.id):
+                prefix = scoped_span_id(trace.id, data.id)
+                candidate = prefix
+                suffix = 2
+                while (
+                    candidate in used_storage_ids
+                    or (found := session.get(Span, candidate)) is not None
+                    and found.trace_id != trace.id
+                ):
+                    candidate = f"{prefix}::{suffix}"
+                    suffix += 1
+            storage_id = candidate
+            span = make_span(data, trace.id, storage_id)
+            trace.spans.append(span)
         else:
             apply_span(span, data)
+        used_storage_ids.add(storage_id)
+        id_map.setdefault(data.id, storage_id)
+        resolved.append((span, data))
+
+    trace_owned_ids = {span.id for span in trace.spans}
+    for span, data in resolved:
+        original_parent = data.parent_span_id
+        if original_parent in id_map:
+            span.parent_span_id = id_map[original_parent]
+        elif span.parent_span_id not in trace_owned_ids:
+            span.parent_span_id = None
+
     session.flush()
     finding_count = run_rules(session, trace)
     session.commit()

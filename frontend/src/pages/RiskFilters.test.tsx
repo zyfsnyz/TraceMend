@@ -49,4 +49,18 @@ describe('风险筛选后端契约', () => {
     await waitFor(() => expect(getTraces).toHaveBeenLastCalledWith(expect.objectContaining({ risk: 'none', page: 1 }), expect.any(AbortSignal)));
     expect(screen.getByRole('option', { name: '仅看有风险' })).toHaveValue('any');
   });
+
+  it('链路列表的状态筛选选择异常时请求参数保持 status=error', async () => {
+    const user = userEvent.setup();
+    renderAt(<TracesPage />, '/traces');
+    await waitFor(() => expect(getTraces).toHaveBeenCalled());
+
+    await user.selectOptions(screen.getByRole('combobox', { name: '状态筛选' }), 'error');
+
+    await waitFor(() => expect(getTraces).toHaveBeenLastCalledWith(
+      expect.objectContaining({ status: 'error', page: 1 }),
+      expect.any(AbortSignal),
+    ));
+    expect(screen.getByRole('combobox', { name: '状态筛选' })).toHaveValue('error');
+  });
 });

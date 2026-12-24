@@ -50,7 +50,7 @@
 
 - 每次重放创建独立 Trace，`parent_id` 指向原 Trace，metadata 记录 `source_trace_id/source_span_id/overrides/mode`。
 - 原 Trace 不被修改；重放成功和上游失败都留下可审计记录。
-- 对比 content、reasoning、tool_calls，给出相似度和 unified diff，并提供跳转到重放 Trace 的入口。
+- 对比 content、reasoning、tool_calls（`tool_calls` 忽略每次随机生成的 `id`，只比函数名与规范化后的参数），给出相似度和 unified diff，并提供跳转到重放 Trace 的入口。
 - 固定提示：单次一致/差异不能单独证明随机性或幻觉成因。
 
 ### 4. 旧数据兼容

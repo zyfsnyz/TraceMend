@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+        with:
+          version: "latest"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
+      - name: Sync locked dependencies
+        run: uv sync --locked --extra dev
+      - name: Ruff
+        run: uv run --frozen ruff check app tests alembic
+      - name: Pytest
+        run: uv run --frozen pytest tests -q
+      - name: E2E smoke (real uvicorn)
+        working-directory: .
+        shell: bash
+        run: |
+          export DB_URL="sqlite:///$RUNNER_TEMP/tracemend-e2e.db"
+          export AGENTTRACE_ENV_FILE="$RUNNER_TEMP/e2e.env"
+          export AGENTTRACE_BOOTSTRAP_ENV="$RUNNER_TEMP/e2e.env"
+          unset ADMIN_KEY PROXY_API_KEY RETENTION_DAYS || true
+          backend/.venv/bin/python -m uvicorn --app-dir backend app.main:app --host 127.0.0.1 --port 18080 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18080/api/health >/dev/null; then break; fi
+            sleep 0.5
+          done
+          backend/.venv/bin/python scripts/e2e_smoke.py --base-url http://127.0.0.1:18080 --cleanup
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run test -- --run
+      - run: npm run lint
+      - run: npm run build

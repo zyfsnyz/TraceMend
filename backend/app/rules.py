@@ -40,6 +40,24 @@ def explicit_fields(value: Any, prefix=""):
                 yield path, item
 
 
+def _answer_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = [
+            item["text"]
+            for item in value
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        ]
+        if parts:
+            return "".join(parts)
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, default=str)
+    return str(value)
+
+
 def final_answer(trace: Trace) -> tuple[str, object | None]:
     final_span = next(
         (span for span in reversed(trace.spans) if span.kind == "llm" and span.content),
@@ -50,14 +68,14 @@ def final_answer(trace: Trace) -> tuple[str, object | None]:
     if isinstance(output, str):
         text = output
     elif isinstance(output, dict):
-        text = str(output.get("content") or output.get("text") or "")
+        text = _answer_text(output.get("content") or output.get("text"))
         if not text and output.get("choices"):
             try:
-                text = output["choices"][0]["message"].get("content") or ""
+                text = _answer_text(output["choices"][0]["message"].get("content"))
             except (KeyError, IndexError, TypeError, AttributeError):
                 text = ""
     if not text and final_span is not None:
-        text = final_span.content or ""
+        text = _answer_text(final_span.content)
     return text, final_span
 
 
@@ -76,9 +94,21 @@ def contains_citation(value: Any) -> bool:
 
 
 def run_rules(session: Session, trace: Trace) -> int:
-    for finding in list(trace.findings):
-        if finding.source == "rule":
-            session.delete(finding)
+    existing_rule_findings = [
+        finding for finding in trace.findings if finding.source == "rule"
+    ]
+    feedback_by_target = {
+        (finding.rule_code, finding.span_id): (finding.feedback, finding.feedback_note)
+        for finding in existing_rule_findings
+        if finding.feedback
+    }
+    feedback_by_rule = {
+        finding.rule_code: (finding.feedback, finding.feedback_note)
+        for finding in existing_rule_findings
+        if finding.feedback and finding.span_id is None
+    }
+    for finding in existing_rule_findings:
+        session.delete(finding)
     session.flush()
 
     findings: list[Finding] = []
@@ -367,6 +397,12 @@ def run_rules(session: Session, trace: Trace) -> int:
                 },
             )
         )
+    for finding in findings:
+        decision = feedback_by_target.get(
+            (finding.rule_code, finding.span_id)
+        ) or feedback_by_rule.get(finding.rule_code)
+        if decision:
+            finding.feedback, finding.feedback_note = decision
     session.add_all(findings)
     session.flush()
-    return len(findings)
+    return sum(finding.feedback != "false_positive" for finding in findings)

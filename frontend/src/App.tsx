@@ -1,5 +1,6 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppLayout } from './components/AppLayout';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { OverviewPage } from './pages/OverviewPage';
 import { TracesPage } from './pages/TracesPage';
 import { TraceDetailPage } from './pages/TraceDetailPage';
@@ -8,7 +9,7 @@ import { GuidePage } from './pages/GuidePage';
 import { SettingsPage } from './pages/SettingsPage';
 
 export default function App() {
-  return <BrowserRouter><Routes><Route element={<AppLayout />}>
+  return <ErrorBoundary><BrowserRouter><Routes><Route element={<AppLayout />}>
     <Route index element={<OverviewPage />} />
     <Route path="traces" element={<TracesPage />} />
     <Route path="traces/:traceId" element={<TraceDetailPage />} />
@@ -16,5 +17,5 @@ export default function App() {
     <Route path="settings" element={<SettingsPage />} />
     <Route path="guide" element={<GuidePage />} />
     <Route path="*" element={<Navigate to="/" replace />} />
-  </Route></Routes></BrowserRouter>;
+  </Route></Routes></BrowserRouter></ErrorBoundary>;
 }

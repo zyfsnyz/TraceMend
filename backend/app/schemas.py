@@ -62,9 +62,14 @@ class TraceIn(BaseModel):
     error: Any = None
 
 
+class FeedbackPatch(BaseModel):
+    feedback: Literal["false_positive"] | None
+    note: str = Field(default="", max_length=2000)
+
+
 class IngestIn(BaseModel):
     trace: TraceIn
-    spans: list[SpanIn] = Field(default_factory=list)
+    spans: list[SpanIn] = Field(default_factory=list, max_length=5000)
 
 
 class ReplayOverrides(BaseModel):

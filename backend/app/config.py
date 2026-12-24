@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 
-from pydantic import field_validator
+from pydantic import ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_PROJECT_ENV = Path(__file__).resolve().parents[2] / ".env"
@@ -33,10 +33,15 @@ class Settings(BaseSettings):
     gateway_cooldown_seconds: int = 30
     default_input_price_per_million: float = 0.0
     default_output_price_per_million: float = 0.0
+    replay_lease_seconds: float = 1800.0
+    retention_days: int = 0
+    proxy_api_key: str | None = None
+    upstream_allowlist: str = ""
+    trusted_hosts: str = "localhost,127.0.0.1,testserver"
 
-    @field_validator("admin_key")
+    @field_validator("admin_key", "proxy_api_key")
     @classmethod
-    def admin_key_must_be_ascii(cls, value: str | None) -> str | None:
+    def admin_key_must_be_ascii(cls, value: str | None, info: ValidationInfo) -> str | None:
         if value and not value.isascii():
-            raise ValueError("ADMIN_KEY 只能使用 ASCII 字符（HTTP 请求头限制）")
+            raise ValueError(f"{info.field_name.upper()} 只能使用 ASCII 字符（HTTP 请求头限制）")
         return value

@@ -1,7 +1,11 @@
+import hashlib
 import json
+import logging
+import math
 from contextlib import suppress
 from copy import deepcopy
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import anyio
@@ -17,10 +21,18 @@ from .audit import (
     make_span,
 )
 from .gateway import gateway_metadata, load_candidates
-from .models import Trace
+from .models import ReplayReservation, Trace
 from .rules import run_rules
 from .schemas import SpanIn
 from .usage import daily_token_usage
+
+logger = logging.getLogger(__name__)
+MAX_TRACE_SPANS = 5000
+
+
+class ReplayOwnershipLostError(RuntimeError):
+    """Raised when a replay reservation was reclaimed by another execution."""
+
 
 router = APIRouter()
 HOP_BY_HOP = {
@@ -61,6 +73,43 @@ def forward_response_headers(
     return result
 
 
+def safe_text(value: object) -> str:
+    """Normalize provider text/multimodal/reasoning payloads for Text columns."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = [
+            segment["text"]
+            for segment in value
+            if isinstance(segment, dict) and isinstance(segment.get("text"), str)
+        ]
+        if parts:
+            return "".join(parts)
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, default=str)
+    return str(value)
+
+
+def safe_token(value: object) -> int:
+    """Return a finite, non-negative integer token count for provider usage."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return max(0, int(value)) if math.isfinite(value) else 0
+    if isinstance(value, str):
+        try:
+            return max(0, int(value.strip()))
+        except ValueError:
+            return 0
+    return 0
+
+
+def safe_label(value: object, default: str) -> str:
+    return value if isinstance(value, str) and value else default
+
+
 def parse_arguments(arguments) -> tuple[object, bool]:
     if not isinstance(arguments, str):
         return arguments, True
@@ -68,6 +117,10 @@ def parse_arguments(arguments) -> tuple[object, bool]:
         return json.loads(arguments), True
     except json.JSONDecodeError:
         return arguments, False
+
+
+def estimated_tokens(text: str) -> int:
+    return (len(text.encode("utf-8")) + 3) // 4 if text else 0
 
 
 def persist_openai_trace(
@@ -82,6 +135,8 @@ def persist_openai_trace(
     gateway: dict | None = None,
     replay: dict | None = None,
     upstream_status: int | None = None,
+    estimate_usage: bool = False,
+    replay_owner_token: str | None = None,
 ) -> None:
     invocation_id = uuid4().hex
     span_prefix = f"{trace_id}-{invocation_id}"
@@ -95,31 +150,94 @@ def persist_openai_trace(
             message = candidate if isinstance(candidate, dict) else {}
         except (KeyError, IndexError, TypeError):
             message = {}
+        if not message and isinstance(output.get("output"), list):
+            text_parts: list[str] = []
+            response_tool_calls: list[dict] = []
+            for entry in output["output"]:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("type") == "message" and isinstance(entry.get("content"), list):
+                    text_parts.extend(
+                        part["text"]
+                        for part in entry["content"]
+                        if isinstance(part, dict) and isinstance(part.get("text"), str)
+                    )
+                elif entry.get("type") == "function_call" and isinstance(entry.get("name"), str):
+                    raw_args = entry.get("arguments")
+                    response_tool_calls.append(
+                        {
+                            "id": entry.get("call_id") or entry.get("id"),
+                            "type": "function",
+                            "function": {
+                                "name": entry["name"],
+                                "arguments": raw_args
+                                if isinstance(raw_args, str)
+                                else json.dumps(raw_args or {}, ensure_ascii=False),
+                            },
+                        }
+                    )
+            message = {
+                "role": "assistant",
+                "content": "".join(text_parts),
+                "tool_calls": response_tool_calls,
+            }
     spans = []
-    sequence = 0
-    messages = payload.get("messages", [])
-    if not isinstance(messages, list) or replay is not None:
-        messages = []
-    for item in messages:
+    messages: list = []
+    raw_messages = payload.get("messages", [])
+    if replay is None and isinstance(raw_messages, list):
+        messages = list(raw_messages)
+    if not messages and replay is None and isinstance(payload.get("input"), (str, list)):
+        if isinstance(payload["input"], str):
+            messages = [{"role": "user", "content": payload["input"]}]
+        else:
+            messages = [
+                item
+                for item in payload["input"]
+                if isinstance(item, dict) and isinstance(item.get("role"), str)
+            ]
+    message_spans = []
+    for message_index, item in enumerate(messages):
         if not isinstance(item, dict):
             continue
         role = item.get("role", "user")
         if not isinstance(role, str):
             role = "user"
         kind = {"user": "user", "system": "system", "tool": "tool_result"}.get(role, "user")
-        spans.append(
+        message_spans.append(
             SpanIn(
-                id=f"{span_prefix}-message-{sequence}",
-                sequence=sequence,
+                id=f"{span_prefix}-message-{message_index}",
+                sequence=message_index,
                 kind=kind,
                 name=f"{role} 消息",
-                content=str(item.get("content") or ""),
+                content=safe_text(item.get("content")),
                 input=item,
                 tool_name=item.get("name"),
                 tool_result=item.get("content") if role == "tool" else None,
             )
         )
-        sequence += 1
+    spans.extend(message_spans)
+    prompt_tokens = safe_token(
+        usage.get("prompt_tokens")
+        if usage.get("prompt_tokens") is not None
+        else usage.get("input_tokens")
+    )
+    sequence = len(messages)
+    completion_tokens = safe_token(
+        usage.get("completion_tokens")
+        if usage.get("completion_tokens") is not None
+        else usage.get("output_tokens")
+    )
+    total_tokens = safe_token(usage.get("total_tokens")) or (prompt_tokens + completion_tokens)
+    usage_estimated = False
+    if estimate_usage and not usage and status == "completed":
+        prompt_tokens = estimated_tokens(json.dumps(messages, ensure_ascii=False, default=str))
+        completion_tokens = estimated_tokens(
+            safe_text(message.get("content"))
+            + safe_text(message.get("reasoning_content") or message.get("reasoning"))
+        )
+        total_tokens = prompt_tokens + completion_tokens
+        usage_estimated = True
+    is_new_trace = False
     llm_id = f"{span_prefix}-llm"
     spans.append(
         SpanIn(
@@ -132,14 +250,17 @@ def persist_openai_trace(
             ended_at=ended_at,
             input=payload,
             output=output,
-            content=message.get("content"),
-            reasoning=message.get("reasoning_content") or message.get("reasoning"),
-            prompt_tokens=usage.get("prompt_tokens", 0),
-            completion_tokens=usage.get("completion_tokens", 0),
-            total_tokens=usage.get("total_tokens", 0),
+            content=safe_text(message.get("content"))
+            or safe_text(message.get("output_text"))
+            or safe_text(output.get("output_text") if isinstance(output, dict) else None),
+            reasoning=safe_text(message.get("reasoning_content") or message.get("reasoning")),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
             error=error,
             metadata={
                 "invocation_id": invocation_id,
+                **({"usage_estimated": True} if usage_estimated else {}),
                 "upstream_status": (
                     upstream_status
                     if upstream_status is not None
@@ -180,18 +301,35 @@ def persist_openai_trace(
                 parent_span_id=llm_id,
                 sequence=sequence,
                 kind="tool",
-                name=function.get("name", "工具调用"),
-                tool_name=function.get("name"),
+                name=safe_label(function.get("name"), "工具调用"),
+                tool_name=safe_label(function.get("name"), "工具调用"),
                 tool_arguments=arguments,
                 metadata={"tool_schema": schemas.get(function.get("name"), {})},
             )
         )
         sequence += 1
+    prefix_hashes: list[str] = []
+    digest = hashlib.sha256(b"tracemend-prefix-v1").digest()
+    for item in messages:
+        digest = hashlib.sha256(
+            digest
+            + json.dumps(item, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        ).digest()
+        prefix_hashes.append(digest.hex())
+    message_ids = {span.id for span in message_spans}
     with session_factory() as session:
         if replay is None:
             ensure_trace_not_running_replay(session, trace_id)
         else:
             begin_write_transaction(session)
+            if replay_owner_token is not None:
+                reservation = session.get(ReplayReservation, trace_id)
+                if (
+                    reservation is None
+                    or reservation.status != "running"
+                    or reservation.owner_token != replay_owner_token
+                ):
+                    raise ReplayOwnershipLostError("重放预留已被其他执行接管")
         trace = session.get(Trace, trace_id)
         if trace is None:
             trace = Trace(
@@ -204,35 +342,68 @@ def persist_openai_trace(
                 tags=deepcopy((replay or {}).get("tags", [])),
                 metadata_json=deepcopy((replay or {}).get("metadata", {})),
             )
+            is_new_trace = True
             session.add(trace)
             session.flush()
+
+        checkpoint = prefix_hashes
+        if message_spans:
+            stored = (trace.metadata_json or {}).get("_proxy_message_hashes") or []
+            prior_hashes = (
+                [value for value in stored if isinstance(value, str)]
+                if isinstance(stored, list)
+                else []
+            )
+            prefix_len = 0
+            while (
+                prefix_len < len(prior_hashes)
+                and prefix_len < len(prefix_hashes)
+                and prior_hashes[prefix_len] == prefix_hashes[prefix_len]
+            ):
+                prefix_len += 1
+            keep_ids = {span.id for span in message_spans[prefix_len:]}
+            spans = [span for span in spans if span.id not in message_ids or span.id in keep_ids]
+            if len(prefix_hashes) < len(prior_hashes) and prefix_len == len(prefix_hashes):
+                checkpoint = prior_hashes
 
         previous_failed = replay is None and (
             trace.status in {"failed", "error"}
             or any(
-                span.status in {"failed", "error"} or span.error is not None
-                for span in trace.spans
+                span.status in {"failed", "error"} or span.error is not None for span in trace.spans
             )
         )
         next_sequence = max((span.sequence for span in trace.spans), default=-1) + 1
+        max_new_spans = max(0, MAX_TRACE_SPANS - len(trace.spans))
+        if max_new_spans and len(spans) > max_new_spans:
+            non_llm = [span for span in spans if span.kind != "llm"]
+            llm_items = [span for span in spans if span.kind == "llm"]
+            keep_messages = max(0, max_new_spans - len(llm_items))
+            spans = non_llm[-keep_messages:] if keep_messages else []
+            spans.extend(llm_items)
+            spans = spans[:max_new_spans]
+        elif max_new_spans == 0:
+            spans = []
         for data in sorted(spans, key=lambda item: item.sequence):
             span = make_span(data, trace.id)
             span.sequence += next_sequence
             trace.spans.append(span)
 
-        if replay is None:
+        if replay is None and (is_new_trace or trace.source == "openai-proxy"):
             trace.name = "OpenAI 对话代理"
             trace.source = "openai-proxy"
         trace.status = "failed" if previous_failed or status == "failed" else status
-        trace.model = payload.get("model")
+        trace.model = payload.get("model") if isinstance(payload.get("model"), str) else None
         trace.input = payload
         trace.output = output
-        trace.prompt_tokens = (trace.prompt_tokens or 0) + usage.get("prompt_tokens", 0)
-        trace.completion_tokens = (trace.completion_tokens or 0) + usage.get(
-            "completion_tokens", 0
-        )
-        trace.total_tokens = (trace.total_tokens or 0) + usage.get("total_tokens", 0)
+        trace.prompt_tokens = (trace.prompt_tokens or 0) + prompt_tokens
+        trace.completion_tokens = (trace.completion_tokens or 0) + completion_tokens
+        trace.total_tokens = (trace.total_tokens or 0) + total_tokens
         trace.error = error if error is not None else trace.error
+        if replay is None and messages:
+            trace.metadata_json = {
+                **(trace.metadata_json or {}),
+                "_proxy_message_hashes": checkpoint,
+            }
         if replay is not None and replay.get("metadata"):
             metadata_updates = deepcopy(replay["metadata"])
             existing_replay = (trace.metadata_json or {}).get("replay", {})
@@ -247,9 +418,7 @@ def persist_openai_trace(
         if gateway is not None:
             previous_gateway = (trace.metadata_json or {}).get("gateway", {})
             previous_cost = (
-                previous_gateway.get("cost_usd", 0)
-                if isinstance(previous_gateway, dict)
-                else 0
+                previous_gateway.get("cost_usd", 0) if isinstance(previous_gateway, dict) else 0
             )
             if not isinstance(previous_cost, (int, float)) or isinstance(previous_cost, bool):
                 previous_cost = 0
@@ -273,6 +442,14 @@ def persist_openai_trace(
         session.flush()
         run_rules(session, trace)
         session.commit()
+
+
+def persist_proxy_safely(*args, **kwargs) -> None:
+    """Audit persistence is best-effort and must never replace a model response."""
+    try:
+        persist_openai_trace(*args, **kwargs)
+    except Exception:
+        logger.exception("TraceMend audit persistence failed; preserving proxy response")
 
 
 class SSEAccumulator:
@@ -407,12 +584,16 @@ async def relay_sse(
     requested_model=None,
     attempts=None,
     circuits=None,
+    persist=None,
 ):
     accumulator = SSEAccumulator()
     error = None
     cancelled = False
     try:
-        async for chunk in upstream.aiter_raw():
+        chunks = (
+            upstream.aiter_bytes() if hasattr(upstream, "aiter_bytes") else upstream.aiter_raw()
+        )
+        async for chunk in chunks:
             accumulator.feed(chunk)
             yield chunk
         accumulator.finish()
@@ -467,8 +648,9 @@ async def relay_sse(
                         if candidate is not None and not candidate.explicit and settings is not None
                         else None
                     )
+                    persist_fn = persist or persist_openai_trace
                     await run_db(
-                        persist_openai_trace,
+                        persist_fn,
                         session_factory,
                         trace_id,
                         payload,
@@ -478,6 +660,7 @@ async def relay_sse(
                         ended_at,
                         error,
                         gateway,
+                        estimate_usage=not bool(accumulator.usage),
                     )
                 finally:
                     await upstream.aclose()
@@ -495,7 +678,7 @@ async def network_failure_response(
 ) -> JSONResponse:
     error = {"type": type(exc).__name__, "message": str(exc)}
     await run_db(
-        persist_openai_trace,
+        persist_proxy_safely,
         session_factory,
         trace_id,
         payload,
@@ -591,7 +774,6 @@ def response_json(content: bytes) -> object:
         return {"content": content.decode(errors="replace")}
 
 
-
 @router.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     payload = await request_json_object(request)
@@ -601,14 +783,28 @@ async def chat_completions(request: Request):
     session_factory = request.app.state.session_factory
     await run_db(ensure_trace_id_not_running_replay, session_factory, trace_id)
     budget = settings.gateway_daily_token_budget
+    explicit_upstream = request.headers.get("X-Upstream-Base")
+    if explicit_upstream:
+        try:
+            parsed_explicit = urlsplit(explicit_upstream)
+            _ = parsed_explicit.port
+        except ValueError:
+            raise HTTPException(status_code=502, detail="显式上游地址无效") from None
+        if (
+            parsed_explicit.scheme not in {"http", "https"}
+            or not parsed_explicit.hostname
+            or parsed_explicit.username
+            or parsed_explicit.password
+        ):
+            raise HTTPException(status_code=502, detail="显式上游地址无效")
     if (
-        not request.headers.get("X-Upstream-Base")
+        not explicit_upstream
         and budget
-        and daily_token_usage(session_factory) >= budget
+        and await run_db(daily_token_usage, session_factory) >= budget
     ):
         error = {"type": "DailyTokenBudgetExceeded", "message": "每日 Token 预算已用尽"}
         await run_db(
-            persist_openai_trace,
+            persist_proxy_safely,
             session_factory,
             trace_id,
             payload,
@@ -656,15 +852,13 @@ async def chat_completions(request: Request):
         content = b""
         try:
             if stream:
-                upstream_request = client.build_request(
-                    "POST", url, content=body, headers=headers
-                )
+                upstream_request = client.build_request("POST", url, content=body, headers=headers)
                 upstream = await client.send(upstream_request, stream=True)
             else:
                 upstream = await client.post(url, content=body, headers=headers)
             if not upstream.is_success:
                 content = await upstream.aread()
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             await close_attempt_resources(upstream, client, suppress_errors=True)
             if not candidate.explicit:
                 request.app.state.circuits.record_failure(
@@ -704,11 +898,11 @@ async def chat_completions(request: Request):
             if not stream:
                 if not candidate.explicit:
                     request.app.state.circuits.record_success(candidate.circuit_key)
-                attempts.append(
-                    {**info, "outcome": "success", "status_code": upstream.status_code}
-                )
+                attempts.append({**info, "outcome": "success", "status_code": upstream.status_code})
             if stream:
-                response_headers = forward_response_headers(upstream.headers, trace_id)
+                response_headers = forward_response_headers(
+                    upstream.headers, trace_id, decoded=True
+                )
                 if candidate.route:
                     response_headers["X-AgentTrace-Route-Id"] = candidate.route.id
                 return StreamingResponse(
@@ -724,6 +918,7 @@ async def chat_completions(request: Request):
                         requested_model,
                         attempts,
                         request.app.state.circuits,
+                        persist=persist_proxy_safely,
                     ),
                     status_code=upstream.status_code,
                     headers=response_headers,
@@ -731,9 +926,7 @@ async def chat_completions(request: Request):
                 )
             content = upstream.content
             output = response_json(content)
-            response_headers = forward_response_headers(
-                upstream.headers, trace_id, decoded=True
-            )
+            response_headers = forward_response_headers(upstream.headers, trace_id, decoded=True)
             media_type = upstream.headers.get("content-type")
             status_code = upstream.status_code
             await close_attempt_resources(upstream, client)
@@ -743,7 +936,7 @@ async def chat_completions(request: Request):
                 else gateway_metadata(candidate, settings, requested_model, attempts, output)
             )
             await run_db(
-                persist_openai_trace,
+                persist_proxy_safely,
                 session_factory,
                 trace_id,
                 attempt_payload,
@@ -792,7 +985,7 @@ async def chat_completions(request: Request):
             else gateway_metadata(candidate, settings, requested_model, attempts, output)
         )
         await run_db(
-            persist_openai_trace,
+            persist_proxy_safely,
             session_factory,
             trace_id,
             attempt_payload,
@@ -814,7 +1007,7 @@ async def chat_completions(request: Request):
     error = {"type": "CircuitOpen", "message": "所有匹配路由均处于熔断冷却期"}
     gateway = gateway_metadata(candidate, settings, requested_model, attempts, None)
     await run_db(
-        persist_openai_trace,
+        persist_proxy_safely,
         session_factory,
         trace_id,
         payload,
@@ -830,3 +1023,121 @@ async def chat_completions(request: Request):
         content={"detail": "所有匹配路由均处于熔断冷却期，请稍后重试或手动复位"},
         headers={"X-AgentTrace-Id": trace_id},
     )
+
+
+def _load_aux_candidates(session_factory, settings, env_path, model, explicit):
+    with session_factory() as session:
+        return load_candidates(session, settings, env_path, model, explicit)
+
+
+async def proxy_auxiliary(request: Request, suffix: str, method: str = "POST") -> Response:
+    payload = await request_json_object(request) if method == "POST" else {}
+    trace_id = request.headers.get("X-AgentTrace-Id", str(uuid4()))
+    started_at = datetime.now(UTC)
+    settings = request.app.state.settings
+    session_factory = request.app.state.session_factory
+    await run_db(ensure_trace_id_not_running_replay, session_factory, trace_id)
+    explicit = request.headers.get("X-Upstream-Base")
+    if explicit:
+        try:
+            parsed = urlsplit(explicit)
+            _ = parsed.port
+        except ValueError:
+            raise HTTPException(status_code=502, detail="显式上游地址无效") from None
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise HTTPException(status_code=502, detail="显式上游地址无效")
+    budget = settings.gateway_daily_token_budget
+    if method == "POST" and not explicit and budget:
+        if await run_db(daily_token_usage, session_factory) >= budget:
+            return JSONResponse(status_code=429, content={"detail": "每日 Token 预算已用尽"})
+    candidates = await run_db(
+        _load_aux_candidates,
+        session_factory,
+        settings,
+        request.app.state.env_path,
+        payload.get("model") if isinstance(payload.get("model"), str) else None,
+        explicit,
+    )
+    last_response: Response | None = None
+    for index, candidate in enumerate(candidates):
+        attempt_payload = dict(payload)
+        if candidate.target_model:
+            attempt_payload["model"] = candidate.target_model
+        body = (
+            json.dumps(attempt_payload, ensure_ascii=False).encode("utf-8")
+            if method == "POST"
+            else None
+        )
+        headers = candidate_headers(
+            request,
+            candidate,
+            settings,
+            forward_client_authorization=candidate.explicit or index == 0,
+        )
+        url = f"{candidate.upstream_base.rstrip('/')}{suffix}"
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                upstream = await client.request(method, url, content=body, headers=headers)
+            raw = upstream.content
+            status_code = upstream.status_code
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            last_response = JSONResponse(
+                status_code=502, content={"detail": f"上游错误：{type(exc).__name__}"}
+            )
+            if candidate.explicit or index + 1 == len(candidates):
+                audit_error = {"type": type(exc).__name__, "message": str(exc)}
+                await run_db(
+                    persist_proxy_safely,
+                    session_factory,
+                    trace_id,
+                    payload,
+                    None,
+                    "failed",
+                    started_at,
+                    datetime.now(UTC),
+                    audit_error,
+                )
+                last_response.headers["X-AgentTrace-Id"] = trace_id
+                return last_response
+            continue
+        status = "completed" if upstream.is_success else "failed"
+        error = None if upstream.is_success else {"status_code": status_code}
+        await run_db(
+            persist_proxy_safely,
+            session_factory,
+            trace_id,
+            payload,
+            response_json(raw),
+            status,
+            started_at,
+            datetime.now(UTC),
+            error,
+            None,
+            None,
+            status_code,
+        )
+        response_headers = forward_response_headers(upstream.headers, trace_id, decoded=True)
+        last_response = Response(
+            content=raw,
+            status_code=status_code,
+            headers=response_headers,
+            media_type=upstream.headers.get("content-type"),
+        )
+        if upstream.is_success or candidate.explicit or not retryable_upstream(status_code):
+            return last_response
+    return last_response or JSONResponse(status_code=503, content={"detail": "没有可用上游"})
+
+
+@router.post("/v1/responses")
+async def responses_api(request: Request):
+    return await proxy_auxiliary(request, "/responses")
+
+
+@router.post("/v1/embeddings")
+async def embeddings_api(request: Request):
+    return await proxy_auxiliary(request, "/embeddings")
+
+
+@router.get("/v1/models")
+async def models_api(request: Request):
+    return await proxy_auxiliary(request, "/models", method="GET")

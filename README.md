@@ -2,6 +2,8 @@
 
 > **让每一次 Agent 出错，都有迹可循。**
 
+[![CI](https://github.com/zyfsnyz/TraceMend/actions/workflows/ci.yml/badge.svg)](https://github.com/zyfsnyz/TraceMend/actions/workflows/ci.yml)
+
 **TraceMend（迹修）** 是一个中文、本地优先、可自托管的 **Agent 审计与链路回放工作台**。它把模型调用、工具行为、Token、耗时与错误串成一条能看清、能复盘、能验证的证据链，并让你从历史 LLM Span 发起一次边界明确的重放实验，用新旧输出对比回答：**改了参数以后，结果到底变了什么？**
 
 [核心功能](#功能) · [Replay Studio](#agent-链路回放器--replay-studio) · [快速开始](#快速开始) · [接入指南](#接入) · [验证记录](docs/verification.md)
@@ -36,13 +38,13 @@ Agent 的问题往往不是日志里多了一行红色错误，而是“它为�
 
 ## 功能
 
-- **OpenAI 兼容代理**：`/v1/chat/completions` 非流式与 SSE 流式转发，保留上游状态码和响应，记录消息、工具调用、内容、Token、模型和异常。
+- **OpenAI 兼容代理**：`/v1/chat/completions` 非流式与 SSE 流式转发，并覆盖非流式 `/v1/responses`、`/v1/embeddings` 和 `GET /v1/models`；保留上游状态码和响应，记录消息、工具调用、内容、Token（兼容 `input_tokens/output_tokens`，流式缺 usage 时做标记估算）、模型和异常。
 - **网页连接设置**：在“连接设置”中配置默认模型、MCP 与二阶检测模型，保存后立即生效；密钥只写入被 Git 忽略的本地 `.env`，API 不回显。
 - **轻量模型网关**：按模型名称和通配符匹配多条上游规则，支持优先级、408/425/429/5xx/网络错误自动切换、连续失败熔断、每日 Token 预算和按配置价格估算 USD 成本。
-- **MCP 代理**：转发 JSON-RPC，记录 `initialize`、`tools/list`、`tools/call` 及工具结果或错误。
+- **MCP 代理**：转发 JSON-RPC，记录 `initialize`、`tools/list`、`tools/call` 及工具结果或错误；支持解析 Streamable HTTP 的 `text/event-stream` 响应入审计（同时原样透传客户端）。
 - **框架无关接入**：自定义 Agent 可直接 `POST /api/traces/ingest`，无需安装专用 SDK。
 - **免费规则检测**：工具异常、空工具结果、参数/schema 问题、同名同参数重复调用、声明来源但无来源证据、工具证据未支撑的数字、明确状态冲突。
-- **审计工作台**：搜索和筛选、链路 DAG、时间线与单步回放、原始输入/输出、Finding 证据、评论与解决状态。
+- **审计工作台**：按关键词（含 Trace ID）与状态（“异常”覆盖 `error`/`failed`）筛选、链路 DAG、时间线与单步回放、原始输入/输出、Finding 证据与**标记/撤销误报**（规则重跑保留判断，统计与风险筛选排除误报）、评论与解决状态。
 - **Agent 链路回放**：零 Token 逐步回放历史 Span；选中单个 LLM Span 后可按当前路由付费重放并比较新旧输出，详见下节。
 - **报告**：导出中文 Markdown 和 PDF 审计报告。
 - **可选二阶 LLM 检测**：与免费规则分来源保存，不参与默认启动和自动分析。
@@ -56,9 +58,9 @@ Agent 的问题往往不是日志里多了一行红色错误，而是“它为�
 - **零 Token 逐步回放（ReplayBar）**：按 Span `sequence` 播放、暂停、前后跳转或直接选择步骤，并同步 DAG、时间线与 Span 详情。它只读取已保存的审计记录，不请求模型、不执行工具，也不还原真实墙钟耗时。
 - **单步 LLM 真实重放（Replay Studio）**：选中一个 LLM Span，确认可能产生费用后，使用**当前保存的路由与密钥**重新请求该次 `chat/completions`，可覆盖 `model/temperature/top_p/seed/max_tokens`。只重放所选 LLM Span；不会执行返回的 `tool_calls`、不重放其他 Span，也不恢复完整链路。历史请求的 URL 与客户端凭据不会被复用。
 
-每次真实重放都必须携带 UUID 格式的 `Idempotency-Key`，重放 Trace 的 ID 为该键（按 UUID 规范化）。相同键与相同请求体重试会返回已保存结果，不重复请求上游；执行中或请求体变化会返回 409。首次响应快照形成前，服务端通过原子写事务拒绝针对该重放 Trace 的 Ingest、删除、二次分析及同 ID 代理写入（409），防止并发写入污染运行中的证据。async 请求中的数据库锁等待和持久化在工作线程执行，避免慢写者阻塞其他在线请求。重放遵守每日 Token 预算和当前路由的熔断/可重试回退（408/425/429/5xx/网络错误）：预算用尽返回 429，所有候选路由均处于熔断冷却期返回 503。
+每次真实重放都必须携带 UUID 格式的 `Idempotency-Key`，重放 Trace 的 ID 为该键（按 UUID 规范化）。相同键与相同请求体重试会返回已保存结果，不重复请求上游；请求体或来源变化始终返回 409，也不会删除旧预留或再次调用上游。首次响应快照形成前，服务端通过原子写事务拒绝针对该重放 Trace 的 Ingest、删除、二次分析及同 ID 代理写入（409），防止并发写入污染运行中的证据。async 请求中的数据库锁等待和持久化在工作线程执行，避免慢写者阻塞其他在线请求。重放遵守每日 Token 预算和当前路由的熔断/可重试回退（408/425/429/5xx/网络错误）：预算用尽返回 429，所有候选路由均处于熔断冷却期返回 503。
 
-对比结果标记为 `same`、`different` 或 `failed`，逐项给出 content、reasoning、tool_calls 是否一致，以及内容相似度和 unified diff。进入上游调用后的 HTTP/网络/SSE 失败仍以 201 返回 failed Trace、failed Span、failed 对比和网关尝试记录，便于审计与幂等重试。界面展示与报告导出会隐藏常见密钥与 Bearer/`sk-` 字符串；历史请求顶层若含凭据字段会拒绝重放（409）。
+对比结果标记为 `same`、`different` 或 `failed`，逐项给出 content、reasoning、tool_calls 是否一致（`tool_calls` 比较忽略每次调用随机生成的 `id`，只比函数名和解析后的参数），以及内容相似度和 unified diff。重放预留带租约超时（`REPLAY_LEASE_SECONDS`，默认 1800 秒）：服务启动时会把遗留 `running` 预留标记为租约过期失败而不删除 Trace，只有**指纹与来源完全相同**的过期/租约回收预留才会被原子认领重试；执行过程由 `owner_token` 校验归属，被新执行接管的迟到旧任务不会覆盖新结果。进入上游调用后的 HTTP/网络/SSE 失败仍以 201 返回 failed Trace、failed Span、failed 对比和网关尝试记录，便于审计与幂等重试。界面展示与报告导出会隐藏常见密钥与 Bearer/`sk-` 字符串；历史请求顶层若含凭据字段会拒绝重放（409）。
 
 使用方式：打开“审计链路”→ 进入任一 Trace → 用 DAG 下方的回放条零 Token 逐步查看 → 在 DAG、时间线或步骤下拉中选中 LLM Span → 在 Replay Studio 填写可选覆盖参数并确认费用 → 查看新旧输出、差异和归因提示，必要时跳转到独立的重放 Trace。单次一致或差异不能单独证明模型随机性或幻觉成因，需结合多次实验与事实评估。接口字段、状态码和安全边界见 [API 数据契约](docs/api-contract.md)。
 
@@ -80,7 +82,7 @@ Agent / OpenAI SDK / LangChain / MCP Client
        DAG / 时间线 / Finding / 评论 / 报告
 ```
 
-生产部署中，Nginx 提供前端静态文件和 SPA fallback，并将 `/api/`、`/v1/`、`/mcp` 反向代理到后端；SSE 路径关闭代理缓冲。后端应用启动时自动建表，无需另行执行迁移命令。
+生产部署中，Nginx（非 root 镜像，容器内监听 8080）提供前端静态文件和 SPA fallback，并将 `/api/`、`/v1/`、`/mcp` 反向代理到后端；SSE 路径关闭代理缓冲。后端启动时通过 **Alembic** 自动执行迁移（老库从基线升级新增列与索引，全新库初始化并写入 `alembic_version`）。
 
 ## 快速开始
 
@@ -98,19 +100,27 @@ docker compose up --build
 - 后端 API：<http://127.0.0.1:8000>
 - 健康检查：<http://127.0.0.1:8000/api/health>
 
-启动后可直接打开“连接设置”网页配置模型与 MCP；非敏感的网关策略保存在 SQLite，密钥写入本地 `.env` 并立即生效。也可继续手动编辑 `.env`。
+启动后可直接打开“连接设置”网页配置模型与 MCP；非敏感的网关策略保存在 SQLite，密钥写入容器持久卷中的 `/data/.env` 并立即生效。两个容器都以非 root 用户运行（后端 UID 10001，前端 `nginxinc/nginx-unprivileged` 监听 8080）。
 
-Compose 默认仅将端口绑定到 `127.0.0.1`。网页保存的连接配置写入持久化的 `data/.env`，初始 `.env` 以只读方式挂载；`data/.env` 中的同名配置在重启后优先，`ADMIN_KEY` 仍由 Compose 环境显式管理。`data/` 已被 Git 忽略。如需对外提供服务，必须显式修改 `ports` 绑定，并务必同时设置强 `ADMIN_KEY`、在入口启用 TLS、在可信网关或网络层配置上游地址白名单及代理客户端访问控制。**设置 `ADMIN_KEY` 不会保护 `/v1` 和 `/mcp`**：这两个协议代理无论是否设置管理密钥，都必须由反向代理、网关鉴权或网络 ACL 限制访问；应用也尚未实现上游地址白名单，不要将未鉴权代理直接暴露到公网。
+Compose 默认仅将端口绑定到 `127.0.0.1`。SQLite 数据库与网页保存的连接配置存放在**命名卷 `tracemend-data`** 的 `/data/agenttrace.db` 与 `/data/.env`（非 root 用户可写；仓库根目录 `./.env` 以只读方式挂载为初始引导配置）；`/data/.env` 中的同名配置在重启后优先，`ADMIN_KEY`/`PROXY_API_KEY` 等也可由 Compose 环境显式注入。
+
+如需让局域网或公网访问，必须显式修改 `ports` 绑定，并**同时**配置：强 `ADMIN_KEY`（保护 `/api/*`）、强 `PROXY_API_KEY`（保护 `/v1/*` 与 `/mcp`）、`UPSTREAM_ALLOWLIST`（限制 `X-Upstream-Base`/`X-MCP-Upstream` 可指向的主机）、入口 TLS，以及把实际域名/IP 加入 `TRUSTED_HOSTS`（否则非本机 Host 会返回 400，跨站 Origin 会返回 403）。默认未设置 `PROXY_API_KEY` 时协议代理不校验令牌，只适合本机回环使用。
 
 前端 Nginx 通过 `client_max_body_size 20m` 将经前端代理的请求体上限设为 20 MiB，超限请求会由 Nginx 拒绝；直接访问后端端口不经过这一前端代理限制。
 
-SQLite 文件持久化在宿主机 `./data/agenttrace.db`。前端等待后端健康后启动。停止服务：
+SQLite 文件持久化在命名卷 `tracemend-data`（可执行 `docker volume inspect tracemend-data` 查看位置）。若要从早期版本的宿主机 `./data/agenttrace.db` 迁移数据，先停止服务，再执行：
+
+```bash
+docker run --rm -v tracemend-data:/data -v "$PWD/data:/backup:ro" alpine sh -c 'cp /backup/agenttrace.db /data/agenttrace.db && chown 10001:10001 /data/agenttrace.db'
+```
+
+前端等待后端健康后启动。停止服务：
 
 ```bash
 docker compose down
 ```
 
-`down` 不删除 `./data`。构建只复制后端应用、前端源码和必要构建配置，不复制 `.env`、`data/` 或 `node_modules/`。
+`docker compose down` 不删除命名卷；只有显式执行 `docker compose down -v` 才会清空数据卷。构建只复制后端应用、Alembic 迁移、字体资源、前端源码和必要构建配置，`.dockerignore` 排除了 `.env`、`data/`、`artifacts/` 和 `node_modules/`。
 
 ### 本地开发
 
@@ -168,6 +178,11 @@ python scripts/seed_demo.py
 | `CHECK_MODEL_NAME` | `gpt-4o-mini` | 可选检测模型名称 |
 | `CHECK_MODEL_TIMEOUT` | `60` | 可选检测模型请求超时秒数 |
 | `ADMIN_KEY` | 空 | 设置后，除健康检查外的 `/api/*` 需要 `X-Admin-Key`；只能使用 ASCII 字符 |
+| `PROXY_API_KEY` | 空 | 设置后，`/v1/*` 与 `/mcp` 需携带 `Authorization: Bearer <token>` 或 `X-Proxy-Key: <token>`；仅 ASCII |
+| `UPSTREAM_ALLOWLIST` | 空（不限） | 逗号分隔的主机名白名单，限制请求头 `X-Upstream-Base` 与 `X-MCP-Upstream` 的上游主机 |
+| `TRUSTED_HOSTS` | `localhost,127.0.0.1,testserver` | 可信 `Host` 头列表，支持 `*.domain` / `.domain` 后缀与 `*`；防 DNS rebinding |
+| `RETENTION_DAYS` | `0`（保留） | 大于 0 时，启动阶段清理超过该天数且非 `running` 的历史 Trace 与终态重放预留 |
+| `REPLAY_LEASE_SECONDS` | `1800` | 运行中 `running` 重放预留的租约秒数，超时后标记失败并释放保护；进程重启时一律清理遗留 `running` 预留 |
 
 `.env` 被 Git 忽略，`.env.example` 不含真实密钥。
 
@@ -178,7 +193,7 @@ python scripts/seed_demo.py
 - 对 408、425、429、5xx 和网络错误尝试下一路由；其他 4xx（含 400、401、403、404）不重试。连续失败达到阈值后临时熔断，可在网页手动重置。
 - 认证头转发：路由配置了 `api_key` 时使用该密钥覆盖客户端 `Authorization`，并清除 `api-key`、`x-api-key`、Cookie、token/secret/signature 等其他客户端凭据头。只有首个候选路由可在未配置密钥时透传调用方凭据；故障切换到后续候选时一律清除这些凭据，备用路由需要自己的 `api_key`，避免跨服务商泄露。`DEFAULT_UPSTREAM_KEY` 只作用于默认上游，且仅当客户端未提供 `Authorization` 或使用保留占位 `agenttrace` 时替换；显式 `X-Upstream-Base` 直连始终原样透传，不注入服务端密钥。
 - 每日预算按 UTC 当天 `[00:00, 次日 00:00)` 内每次 `openai-proxy` 或 `replay` LLM Span 的 `total_tokens` 统计，而不是按聚合 Trace 的首次开始时间；跨天复用 Trace ID 不会漏计，未来时间戳也不会计入今天。超出后返回 429，设为 0 表示不限。
-- 成本按实际 usage 与配置的每百万 Token USD 单价估算；未配置价格或上游未返回 usage 时不产生可靠成本值。
+- 成本按 usage 与配置的每百万 Token USD 单价估算；上游流式响应未返回 usage 时会按 UTF-8 字节长度估算 token，并在 Span `metadata.usage_estimated=true` 标记，估算值只供预算参考，不等同于上游账单。未配置价格时不产生成本金额。
 - 流式响应在收到上游响应头前可切换路由；开始向客户端发送 SSE 后不再重试，以免拼接受损响应。下游主动停止或断开会记录未完成 Trace 并完成资源清理，但不会把健康上游计入失败熔断。
 - 当前不包含相同 Prompt 缓存、多用户 Quota 或完整 LiteLLM 协议适配。
 
@@ -247,7 +262,7 @@ export MCP_TOOL_NAME='get_weather'
 python examples/mcp_client.py
 ```
 
-未提供请求头时使用 `DEFAULT_MCP_UPSTREAM`。`/mcp/{path}` 用于需要额外路径的 MCP 服务。
+未提供请求头时使用 `DEFAULT_MCP_UPSTREAM`。`/mcp/{path}` 用于需要额外路径的 MCP 服务。POST 响应若为 `text/event-stream`，后端会把最后一个含 `result`/`error` 的 JSON-RPC 事件写入审计（原始事件数组保留在 `output.events`），并把原始 SSE 字节原样返回客户端；当前不接管 MCP `GET` 常驻 SSE 订阅流。若配置了 `PROXY_API_KEY`，MCP/OpenAI 客户端请额外携带 `X-Proxy-Key`（不会转发给上游）。
 
 ### 自定义 Agent：主动 ingest
 
@@ -282,10 +297,10 @@ curl -X POST http://127.0.0.1:8000/api/traces/ingest \
 ## 数据隐私与安全边界
 
 - Trace、prompt、模型输出、工具参数、工具结果、Finding 和评论默认保存在本地 SQLite；这些数据本身可能含敏感信息，请按日志级别保护 `./data` 和导出报告。
-- 上游与 MCP `Authorization` 只用于当次代理转发，不作为审计内容写入数据库；`X-Admin-Key` 也不会转发给上游。网页和路由密钥保存在被 Git 忽略的 `.env`（Compose 为 `data/.env`），接口只返回“是否已配置”，不会回显密钥。
-- `X-Upstream-Base` 和 `X-MCP-Upstream` 能把数据发送到指定服务。只允许可信客户端访问代理，部署到共享环境时应增加网络访问控制、TLS 和上游地址白名单。
+- 上游与 MCP `Authorization` 只用于当次代理转发，不作为审计内容写入数据库；`X-Admin-Key`、`X-Proxy-Key` 以及命中 `PROXY_API_KEY` 的 Bearer 令牌会在转发前剥离，不会发给上游。网页和路由密钥保存在被 Git 忽略的 `.env`（Compose 为 `data/.env`），接口只返回“是否已配置”，不会回显密钥。
+- `X-Upstream-Base` 和 `X-MCP-Upstream` 能把数据发送到指定服务。中间件已默认校验 `Host`（`TRUSTED_HOSTS`）与浏览器 `Origin`（允许同源及 `localhost:3000/5173` 等本地开发来源，拒绝任意外站跨站 POST），并要求所有代理 `POST` 请求使用 `application/json`（否则 415）。但默认不设置访问令牌，共享或局域网部署必须设置 `PROXY_API_KEY` 与 `UPSTREAM_ALLOWLIST`，并配合 TLS 和网络访问控制。
 - `ADMIN_KEY` 保护管理 API，不是上游 API key，也不替代公网身份认证方案。`ADMIN_KEY` 只能使用 ASCII 字符（HTTP 请求头限制），非 ASCII 配置会在启动时直接报错。前端收到 401 会自动打开“管理密钥设置”，验证后只把密钥保存在当前标签页的 `sessionStorage`，并在 API 请求和报告下载中附带 `X-Admin-Key`。
-- `ADMIN_KEY` **不保护** `/v1` 与 `/mcp` 协议代理；这两个入口需要由反向代理、网络 ACL 或网关鉴权限制访问。
+- `ADMIN_KEY` **不保护** `/v1` 与 `/mcp` 协议代理；这两个入口由独立的 `PROXY_API_KEY`（未设置则不鉴权）、Origin/Host 防护、`UPSTREAM_ALLOWLIST` 及外层网络 ACL/TLS 保护。熔断器状态仍保存在单进程内存中，多 worker 或多实例之间不共享。
 - 免费规则在本地运行，不需要外网。只有显式启用并调用二阶 LLM 检测时，检测所需内容才会发往配置的检测模型服务。
 - `DELETE /api/traces/{id}` 删除本地审计记录；宿主机备份、已导出报告和上游服务商的数据需分别管理。
 
@@ -296,14 +311,15 @@ curl -X POST http://127.0.0.1:8000/api/traces/ingest \
 | 方法与路径 | 说明 |
 |---|---|
 | `GET /api/health` | 服务、数据库状态与版本 |
-| `GET /api/traces?q=&status=&risk=&tag=&from=&to=&page=&page_size=` | 分页、搜索和筛选 Trace |
+| `GET /api/traces?q=&status=&risk=&tag=&from=&to=&page=&page_size=` | 分页搜索/筛选 Trace（摘要序列化，含 `span_count`、`risk_count`、`risk_severities`，`input/output` 延迟加载为 null；`status=error` 同时匹配 `failed`） |
 | `GET /api/traces/{id}` | Trace、按 sequence 排序的 spans、findings、comments |
 | `DELETE /api/traces/{id}` | 删除本地 Trace 及关联记录 |
 | `POST /api/traces/ingest` | 框架无关 Trace/Span 批量接入，幂等 upsert 并运行规则 |
 | `POST /api/traces/{id}/spans/{span_id}/comments` | 针对 Span 添加评论/标注 |
 | `POST /api/traces/{id}/comments` | 针对 Trace 添加评论/标注 |
 | `PATCH /api/comments/{id}` | 更新评论内容或 `open/resolved` 状态 |
-| `POST /api/traces/{id}/reanalyze` | 重新运行免费规则 |
+| `POST /api/traces/{id}/reanalyze` | 重新运行免费规则（保留既有误报标记） |
+| `PATCH /api/findings/{id}/feedback` | 提交 `{"feedback":"false_positive"\|null,"note":"..."}` 标记或撤销误报 |
 | `POST /api/traces/{id}/spans/{span_id}/replay` | 单步 LLM 真实重放；需 UUID `Idempotency-Key`，可能产生费用，详见 API 契约 |
 | `POST /api/traces/{id}/llm-check` | 显式执行可选二阶 LLM 检测；未启用/未配置返回 409 |
 | `GET /api/traces/{id}/report.md` | 下载 Markdown 报告 |
@@ -318,7 +334,9 @@ curl -X POST http://127.0.0.1:8000/api/traces/ingest \
 | `DELETE /api/gateway/routes/{id}` | 删除路由并清除其独立密钥变量 |
 | `POST /api/gateway/routes/{id}/reset` | 手动重置熔断状态 |
 | `POST /v1/chat/completions` | OpenAI 兼容非流式/SSE 透明代理 |
-| `POST /mcp`、`POST /mcp/{path}` | MCP JSON-RPC 透明代理 |
+| `POST /v1/responses` | OpenAI Responses 非流式代理与审计（支持 `output_text` 与 `input_tokens/output_tokens`） |
+| `POST /v1/embeddings`、`GET /v1/models` | Embeddings 与模型列表代理转发与审计 |
+| `POST /mcp`、`POST /mcp/{path}` | MCP JSON-RPC 透明代理（支持 Streamable HTTP SSE 响应审计解析） |
 
 ## 测试与真实全流程验收
 
@@ -326,9 +344,9 @@ curl -X POST http://127.0.0.1:8000/api/traces/ingest \
 
 ```bash
 cd backend
-python -m pip install -r requirements-dev.txt
-python -m pytest -q
-python -m ruff check .
+uv sync --frozen --extra dev   # 或 python -m pip install -r requirements-dev.txt
+uv run pytest tests -q         # 或 python -m pytest tests -q
+uv run ruff check app tests alembic
 ```
 
 ```bash
@@ -344,13 +362,13 @@ npm run build
 python -m py_compile scripts/seed_demo.py scripts/e2e_smoke.py examples/openai_demo.py examples/mcp_client.py
 ```
 
-后端已在 8000 端口运行时，执行真实端到端验收：
+后端已在 8000 端口运行时，执行真实端到端验收（脚本默认连接 `http://127.0.0.1:8000`，可用 `--base-url` 指定其他实例；它自己启动模拟上游，不会替你启动 TraceMend）：
 
 ```bash
-python scripts/e2e_smoke.py
+python scripts/e2e_smoke.py --base-url http://127.0.0.1:8000 --cleanup
 ```
 
-该脚本会启动两个仅监听 `127.0.0.1` 随机端口的本地 HTTP 模拟上游，**不访问外网、不需要 key**，实际完成：
+该脚本会启动两个仅监听 `127.0.0.1` 随机端口的本地 HTTP 模拟上游，**不访问外网、不需要 key**，实际完成（`--cleanup` 结束后自动删除创建的 Trace）：
 
 1. OpenAI 非流式代理及响应标记、`X-AgentTrace-Id` 检查。
 2. OpenAI SSE 流式代理：上游发出首个含标记的 `data` chunk 后暂停，客户端必须在放行及上游响应结束前逐行收到它，再检查完整内容与 `[DONE]`。
@@ -358,7 +376,7 @@ python scripts/e2e_smoke.py
 4. 轮询详情 API，断言 spans、内容和 usage 已落库，并检查 MCP 工具名、参数和结果。
 5. 下载 Markdown/PDF，检查 Markdown 标题与 PDF `%PDF` 魔数，保存到 `artifacts/`。
 
-默认保留三条验收 Trace 供界面查看；无论验收成功或失败都要尝试删除本次已创建的 Trace，请使用：
+不传 `--cleanup` 时会保留三条验收 Trace 供界面查看；传入 `--cleanup` 时无论验收成功或失败都会尝试删除本次已创建的 Trace：
 
 ```bash
 python scripts/e2e_smoke.py --cleanup
@@ -366,22 +384,39 @@ python scripts/e2e_smoke.py --cleanup
 
 如启用管理鉴权，先设置 `ADMIN_KEY` 环境变量。脚本任一步失败都会以非零状态退出；`--cleanup` 会尝试清理全部本次 Trace，清理失败不会掩盖原始验收异常。
 
-本机已执行的测试、浏览器验收、Hermes 接入和未执行项记录在 [`docs/verification.md`](docs/verification.md)。
+本机已执行的测试、浏览器验收、Hermes 接入和未执行项记录在 [`docs/verification.md`](docs/verification.md)。仓库已配置 GitHub Actions（`.github/workflows/ci.yml`），在 push 和 PR 时自动运行后端 ruff/pytest、真实 uvicorn E2E 与前端测试/ESLint/构建。
+
+### 数据迁移与保留策略
+
+数据库 schema 由 Alembic 管理（`backend/alembic/`）。升级老库时应用启动自动执行 `upgrade head`；也可在 `backend/` 手动执行：
+
+```bash
+uv run alembic current
+uv run alembic upgrade head
+```
+
+默认不自动删除历史 Trace。设置 `RETENTION_DAYS=30`（示例）后，每次启动会清理最后活动时间早于 30 天且状态不是 `running` 的 Trace、关联 Span/Finding/评论以及对应终态重放预留。当前软规则误报可在详情页“标记误报”，`rule_code + span_id` 相同的规则重跑会继承该标记，总览与风险统计排除误报。
+
+### 共享部署检查清单
+
+1. 设置强 `ADMIN_KEY`（管理 API）和独立的强 `PROXY_API_KEY`（`/v1/*`、`/mcp`）。
+2. 设置 `UPSTREAM_ALLOWLIST` 限制可显式转发的上游主机名，并设置 `TRUSTED_HOSTS` 包含实际访问域名。
+3. 保持端口默认只绑 `127.0.0.1` 并在可信反向代理后终止 TLS；不要直接把无令牌代理暴露到公网。
+4. 上游流式请求若上游不支持 `stream_options.include_usage`，Token 预算依赖本地估算（`metadata.usage_estimated=true`），高精度计费仍需上游回传 usage。
 
 ## 路线图
 
 - 相同请求缓存、按用户/API Key 配额与更细粒度的路由策略。
 
 - 更多 Agent 框架的一键适配与 OpenTelemetry 导入。
-- 可配置上游白名单、保留周期和审计数据脱敏策略。
-- 更细的规则配置、误报反馈与团队权限。
+- 更细的规则配置（含英文语义规则与阈值自学习）、跨进程共享熔断状态与团队权限。
 - 更多报告模板和外部工单系统集成。
 
 路线图是后续方向，不表示这些能力已经完成。
 
 ## 字体许可
 
-PDF 报告内嵌 Noto Sans SC 字体子集，字体文件位于 `backend/assets/fonts/`，使用 SIL Open Font License 1.1；许可全文见同目录 `OFL.txt`。容器构建会一并复制该字体目录，因此 Linux 环境无需安装额外中文字体。
+PDF 报告内嵌 Noto Sans SC 字体子集，字体文件位于 `backend/assets/fonts/`，仓库中已预子集化（GB2312 汉字全集 + ASCII/常用符号 + 代码库文案字符，约 3.69 MB，可用 `scripts/subset_font.py` 在完整字体上重新生成），使用 SIL Open Font License 1.1；许可全文见同目录 `OFL.txt`。容器构建会一并复制该字体目录，因此 Linux 环境无需安装额外中文字体。
 
 ## License
 

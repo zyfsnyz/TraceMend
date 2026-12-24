@@ -49,7 +49,7 @@ describe('网页设置中心', () => {
     expect(payload.default_upstream_key).toBe('new-secret');
     expect(payload.check_model_key).toBeUndefined();
     expect(payload.default_mcp_key).toBeUndefined();
-    expect(payload.default_upstream_model).toBe('deepseek-chat');
+    expect(payload.default_upstream_model).toBeUndefined();
   });
 
   it('通过网页表单创建模型路由，不需要手编辑 JSON 或环境变量', async () => {
@@ -96,5 +96,56 @@ describe('网页设置中心', () => {
     await waitFor(() => expect(api.updateGatewayRoute).toHaveBeenCalled());
     expect(api.updateGatewayRoute.mock.calls[0][0]).toBe('route-1');
     expect(api.updateGatewayRoute.mock.calls[0][1].api_key).toBe('');
+  });
+
+  it('URL 含 REDACTED 时只改每日预算，保存与连接测试都不回写未改 URL', async () => {
+    const redactedSettings: AppSettings = {
+      ...settings,
+      default_upstream_base: 'http://upstream.internal/v1?api_key=REDACTED',
+      default_mcp_upstream: 'http://mcp.internal/mcp?token=REDACTED',
+      check_model_base: 'http://check.internal/v1?key=REDACTED',
+    };
+    api.getSettings.mockResolvedValue(redactedSettings);
+    api.getGatewayRoutes.mockResolvedValue({ items: [] });
+    api.saveSettings.mockImplementation(async (payload: Record<string, unknown>) => ({ ...redactedSettings, ...payload }));
+    api.testConnection.mockResolvedValue({ ok: true, kind: 'openai', message: '连接正常' });
+    const user = userEvent.setup();
+    render(<SettingsPage />);
+    await screen.findByDisplayValue(redactedSettings.default_upstream_base);
+
+    const budgetInput = screen.getByLabelText(/每日 Token 预算/);
+    await user.clear(budgetInput);
+    await user.type(budgetInput, '500000');
+    await user.click(screen.getByRole('button', { name: '保存全部设置' }));
+
+    await waitFor(() => expect(api.saveSettings).toHaveBeenCalledTimes(1));
+    expect(api.saveSettings.mock.calls[0][0]).toEqual({ gateway_daily_token_budget: 500000 });
+
+    await user.click(screen.getAllByRole('button', { name: '保存并测试连接' })[0]);
+    await waitFor(() => expect(api.testConnection).toHaveBeenCalledWith('openai'));
+    expect(api.saveSettings).toHaveBeenCalledTimes(2);
+    expect(api.saveSettings.mock.calls[1][0]).toEqual({});
+  });
+
+  it('只发送用户实际改过的 URL 字段，未改的脱敏 URL 不发送', async () => {
+    const redactedSettings: AppSettings = {
+      ...settings,
+      default_upstream_base: 'http://upstream.internal/v1?api_key=REDACTED',
+      check_model_base: 'http://check.internal/v1?key=REDACTED',
+    };
+    api.getSettings.mockResolvedValue(redactedSettings);
+    api.getGatewayRoutes.mockResolvedValue({ items: [] });
+    api.saveSettings.mockImplementation(async (payload: Record<string, unknown>) => ({ ...redactedSettings, ...payload }));
+    const user = userEvent.setup();
+    render(<SettingsPage />);
+    await screen.findByDisplayValue(redactedSettings.default_upstream_base);
+
+    const checkBaseInput = screen.getByLabelText('检测模型 Base URL');
+    await user.clear(checkBaseInput);
+    await user.type(checkBaseInput, 'https://new-check.example.com/v1');
+    await user.click(screen.getByRole('button', { name: '保存全部设置' }));
+
+    await waitFor(() => expect(api.saveSettings).toHaveBeenCalledTimes(1));
+    expect(api.saveSettings.mock.calls[0][0]).toEqual({ check_model_base: 'https://new-check.example.com/v1' });
   });
 });
