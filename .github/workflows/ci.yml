@@ -26,7 +26,7 @@ jobs:
       - name: Ruff
         run: uv run --frozen ruff check app tests alembic
       - name: Pytest
-        run: uv run --frozen pytest tests -q
+        run: uv run --frozen python -m pytest tests -q
       - name: E2E smoke (real uvicorn)
         working-directory: .
         shell: bash

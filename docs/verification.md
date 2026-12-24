@@ -40,7 +40,7 @@
 
 ### 已知未验证 / 未覆盖边界（如实记录）
 
-- 本机未安装 Docker，**未实际执行 `docker build` 或 `docker compose up`**；`deploy/*.Dockerfile`、`deploy/nginx.conf`、`docker-compose.yml` 与 `CI` YAML 已静态修改并用 YAML 解析校验，容器非 root 权限与命名卷迁移仍需有 Docker 的环境实跑。
+- 本机未安装 Docker，**未实际执行 `docker build` 或 `docker compose up`**；`deploy/*.Dockerfile`、`deploy/nginx.conf`、`docker-compose.yml` 与 `CI` YAML 已静态修改并用 YAML 解析校验（首轮 GitHub Actions 前端 job 已实测通过；后端 `Pytest` 步骤因直接调用 console script `pytest` 未将 `backend/` 加入 `sys.path` 导致收集阶段 `ModuleNotFoundError: app`，已补 `pythonpath = ["."]` 并改用 `python -m pytest`，本地以直接 `pytest.exe` 复现 8 个收集错误后全量 **439 passed** 修复）；容器非 root 权限与命名卷迁移仍需有 Docker 的环境实跑。
 - `uv.lock` 由 `uv lock` 在本机真实解析生成（36 个包，`uv lock --check` 通过）；CI 远程工作流在本提交推送后由 GitHub Actions 首次执行。
 - `/v1/responses` 目前覆盖非流式请求，未实现 Responses 流式事件审计；MCP 支持 `POST` 的 JSON 与 SSE 响应审计解析，未接管 `GET` 常驻 SSE 流式订阅；上游地址白名单校验显式 `X-Upstream-Base`/`X-MCP-Upstream` 请求头，不拦截网页中显式配置并保存的网关路由；熔断器状态仍为单进程内存态。
 
